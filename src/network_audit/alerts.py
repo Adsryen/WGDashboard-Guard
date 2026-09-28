@@ -28,6 +28,11 @@ DEFAULT_HEALTH_TIMEOUT = timedelta(minutes=5)
 # require a failure timestamp inside this window (2026-09-28: seven identical emails for two
 # transient failures four hours earlier).
 DEFAULT_STORAGE_WRITE_RECENCY = timedelta(minutes=5)
+# A degraded snapshot alone does not say whether anything is wrong: the collector passes through
+# degraded whenever intake outruns the writer, and before batching that happened for seconds at a
+# time on an ordinary evening. The runner polls every 60s, so requiring the episode to be at least
+# this old means two consecutive readings must agree before mail is sent.
+DEFAULT_HEALTH_DEGRADED_SUSTAIN = timedelta(seconds=120)
 ALERT_WINDOW = timedelta(minutes=5)
 MAX_ERROR_SUMMARY_LENGTH = 512
 MAX_POLL_INTERVAL_SECONDS = 3600
@@ -52,6 +57,7 @@ _ERROR_LABELS = {
     "collector configuration unavailable": "采集器配置不可用",
     "audit database unavailable": "审计数据库不可用",
     "audit config sync status unavailable": "审计配置同步状态不可用",
+    "audit intake queue overflow": "审计事件摄入队列已满，事件被丢弃",
     "netlink event buffer overflow": "netlink 事件缓冲溢出",
 }
 
@@ -266,11 +272,14 @@ def evaluate_health_snapshot(
     now: datetime | None = None,
     timeout: timedelta = DEFAULT_HEALTH_TIMEOUT,
     storage_recency: timedelta = DEFAULT_STORAGE_WRITE_RECENCY,
+    degraded_sustain: timedelta = DEFAULT_HEALTH_DEGRADED_SUSTAIN,
 ) -> list[AlertEvent]:
     if not isinstance(timeout, timedelta) or timeout <= timedelta(0):
         raise ValueError("timeout must be a positive timedelta")
     if not isinstance(storage_recency, timedelta) or storage_recency <= timedelta(0):
         raise ValueError("storage_recency must be a positive timedelta")
+    if not isinstance(degraded_sustain, timedelta) or degraded_sustain <= timedelta(0):
+        raise ValueError("degraded_sustain must be a positive timedelta")
     current_time = normalize_utc(now or datetime.now(timezone.utc), "now")
     snapshot_path = Path(path)
     try:
@@ -285,10 +294,18 @@ def evaluate_health_snapshot(
     if current_time - modified_at > timeout:
         events.append(AlertEvent("collector_health", "collector_health", 1, None, detail="health snapshot is stale"))
     elif snapshot.status in {HealthStatus.DEGRADED, HealthStatus.FAILED}:
-        detail = f"collector status is {snapshot.status.value}"
-        if snapshot.last_error:
-            detail = f"{detail} ({snapshot.last_error})"
-        events.append(AlertEvent("collector_health", "collector_health", 1, None, detail=detail))
+        # A snapshot from an older collector has no episode clock. Report immediately rather than
+        # silently: staying quiet because we cannot prove how long a fault has run is how an
+        # outage becomes invisible.
+        degraded_since_at = getattr(snapshot, "degraded_since_at", None)
+        if (
+            degraded_since_at is None
+            or _as_utc(current_time) - _as_utc(degraded_since_at) >= degraded_sustain
+        ):
+            detail = f"collector status is {snapshot.status.value}"
+            if snapshot.last_error:
+                detail = f"{detail} ({snapshot.last_error})"
+            events.append(AlertEvent("collector_health", "collector_health", 1, None, detail=detail))
     elif snapshot.config_sync_status == ConfigSyncStatus.FAILED:
         events.append(AlertEvent("collector_health", "collector_health", 1, None, detail="collector configuration synchronization failed"))
     if storage_write_is_current(snapshot, current_time, storage_recency):

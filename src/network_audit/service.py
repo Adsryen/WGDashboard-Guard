@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 import logging
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import sqlalchemy as db
 from sqlalchemy import event, text
@@ -162,10 +162,26 @@ class NetworkAuditService:
         )
 
     def record_observation(self, observation: AuditObservation | dict[str, Any]) -> None:
-        if not isinstance(observation, AuditObservation):
-            observation = AuditObservation.from_payload(observation)
+        self.record_observations([observation])
+
+    def record_observations(
+        self, observations: Sequence[AuditObservation | dict[str, Any]]
+    ) -> int:
+        """Validate then persist a batch as a single all-or-nothing write.
+
+        The whole batch rolls back together, which is what lets the collector acknowledge it in
+        one step: a partial commit would leave the spool unable to tell which observations already
+        reached the database, and an at-least-once replay would then double-count them.
+        """
+        validated = [
+            observation if isinstance(observation, AuditObservation)
+            else AuditObservation.from_payload(observation)
+            for observation in observations
+        ]
+        if not validated:
+            return 0
         try:
-            self.repository.record_observation(observation)
+            return self.repository.record_observations(validated)
         except SQLAlchemyError as error:
             raise NetworkAuditServiceError("audit database is unavailable") from error
 

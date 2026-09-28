@@ -862,6 +862,172 @@ class NetworkAuditRuntimeLoggingTest(unittest.TestCase):
 
         self.assertEqual(["logging", "service", "runner"], calls)
 
+class NetworkAuditBatchWriteTest(unittest.TestCase):
+    """批量落库必须一事务完成、失败整批回滚，且聚合结果与逐条写入逐列相同。"""
+
+    WINDOW_COLUMNS = (
+        "ConfigurationName", "PeerPublicKey", "PeerNameSnapshot", "TunnelAddress",
+        "DestinationAddress", "DestinationSortKey", "AddressFamily", "Protocol",
+        "DestinationPort", "PortKey", "Decision", "WindowStartedAt",
+        "FirstSeenAt", "LastSeenAt", "ConnectionCount", "BytesFromPeer", "BytesToPeer",
+    )
+    DAILY_COLUMNS = (
+        "AggregateDate", "ConfigurationName", "PeerPublicKey", "PeerNameSnapshot", "TunnelAddress",
+        "DestinationAddress", "AddressFamily", "Protocol", "DestinationPort", "PortKey",
+        "Decision", "FirstSeenAt", "LastSeenAt", "ConnectionCount", "BytesFromPeer", "BytesToPeer",
+    )
+
+    def setUp(self):
+        self.temporary_directory = tempfile.TemporaryDirectory()
+        self.database_path = pathlib.Path(self.temporary_directory.name) / "wgdashboard_audit.db"
+        self.service = NetworkAuditService(self.database_path)
+        # 提交次数才是真问题：修复前每条观测各开一个事务、各 fsync 一次，100 条能压垮摄入队列。
+        self.commits = []
+        self.begins = []
+        # 具名函数而非 self.commits.append：每次取属性都生成新的 bound method 对象，
+        # event.remove 按对象身份查找，会报 "No listeners found"。
+        self._note_commit = lambda connection: self.commits.append(connection)
+        self._note_begin = lambda connection: self.begins.append(connection)
+        db.event.listen(self.service.engine, "commit", self._note_commit)
+        db.event.listen(self.service.engine, "begin", self._note_begin)
+
+    def tearDown(self):
+        db.event.remove(self.service.engine, "commit", self._note_commit)
+        db.event.remove(self.service.engine, "begin", self._note_begin)
+        self.service.engine.dispose()
+        self.temporary_directory.cleanup()
+
+    def _projection(self, service, table, columns):
+        with service.engine.connect() as connection:
+            rows = connection.execute(db.select(table)).mappings().all()
+        return sorted([tuple(row[column] for column in columns) for row in rows])
+
+    def _batch(self):
+        return [
+            observation(observed_at=BASE_TIME, connection_increment=1, bytes_from_peer=10, bytes_to_peer=20),
+            observation(observed_at=BASE_TIME + timedelta(minutes=1), connection_increment=3,
+                        bytes_from_peer=30, bytes_to_peer=40),
+            observation(observed_at=BASE_TIME + timedelta(minutes=2), destination_port=8443,
+                        decision="policy_allowed"),
+            observation(observed_at=BASE_TIME + timedelta(minutes=3), protocol="icmp",
+                        destination_port=None),
+            observation(observed_at=BASE_TIME + timedelta(minutes=4), destination_address="192.168.1.11",
+                        peer_name_snapshot="other-peer"),
+            observation(observed_at=BASE_TIME + timedelta(minutes=6), destination_address="2001:db8::10"),
+        ]
+
+    def test_a_batch_is_persisted_in_a_single_transaction(self):
+        batch = [
+            observation(observed_at=BASE_TIME + timedelta(minutes=index),
+                        destination_address=f"192.168.{index}.10")
+            for index in range(12)
+        ]
+
+        persisted = self.service.record_observations(batch)
+
+        self.assertEqual(12, persisted)
+        self.assertEqual(1, len(self.commits))
+        self.assertEqual(12, len(self._projection(self.service, self.service.repository.activity_windows, self.WINDOW_COLUMNS)))
+        self.assertEqual(12, len(self._projection(self.service, self.service.repository.daily_aggregates, self.DAILY_COLUMNS)))
+
+    def test_an_empty_batch_never_opens_a_transaction(self):
+        self.assertEqual(0, self.service.record_observations([]))
+        self.assertEqual(0, self.service.repository.record_observations([]))
+
+        self.assertEqual([], self.commits)
+        self.assertEqual([], self.begins)
+
+    def test_rows_sharing_a_dimension_inside_one_batch_merge_instead_of_replacing(self):
+        # executemany 的批内自冲突是这次改动最大的风险点：SQLite 的 upsert 只在冲突时累加，
+        # 若批内后一行覆盖前一行，连接数会凭空少算，看起来"写成功"却悄悄丢数据。
+        # 全部落在 12:00 这个五分钟窗口内，才谈得上"同维度合并"。
+        batch = [
+            observation(observed_at=BASE_TIME + timedelta(seconds=offset * 30), connection_increment=2,
+                        bytes_from_peer=10, bytes_to_peer=20)
+            for offset in range(5)
+        ]
+
+        self.service.record_observations(batch)
+
+        records = self.service.query(query_payload())["records"]
+        self.assertEqual(1, len(records))
+        record = records[0]
+        self.assertEqual(10, record["connection_count"])
+        self.assertEqual(50, record["bytes_from_peer"])
+        self.assertEqual(100, record["bytes_to_peer"])
+        self.assertEqual("2026-08-18T12:01:00Z", record["first_seen_at"])
+        self.assertEqual("2026-08-18T12:03:00Z", record["last_seen_at"])
+
+    def test_batched_writes_produce_the_same_rows_as_writing_one_by_one(self):
+        batch = self._batch()
+
+        self.service.record_observations(batch)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            sequential = NetworkAuditService(pathlib.Path(temporary_directory) / "sequential.db")
+            try:
+                for item in batch:
+                    sequential.record_observation(item)
+
+                for table, columns in (
+                    (self.service.repository.activity_windows, self.WINDOW_COLUMNS),
+                    (self.service.repository.daily_aggregates, self.DAILY_COLUMNS),
+                ):
+                    with self.subTest(table=table.name):
+                        self.assertEqual(
+                            self._projection(sequential, table, columns),
+                            self._projection(self.service, table, columns),
+                        )
+            finally:
+                sequential.engine.dispose()
+
+    def test_a_failed_batch_rolls_back_without_leaving_half_written_rows(self):
+        # spool 只能整批重放，前提就是"要么全写要么全不写"。留下半个事务的产物，
+        # 重放会把已落库的观测再累加一次，审计计数凭空翻倍。
+        batch = self._batch()
+        patcher = mock.patch.object(
+            self.service.repository,
+            "_upsert_daily_aggregate",
+            side_effect=db.exc.SQLAlchemyError("audit database is unavailable"),
+        )
+        self.addCleanup(patcher.stop)
+
+        with patcher:
+            with self.assertRaises(NetworkAuditServiceError):
+                self.service.record_observations(batch)
+
+        self.assertEqual([], self.commits)
+        self.assertEqual(1, len(self.begins))
+        self.assertEqual([], self._projection(self.service, self.service.repository.activity_windows, self.WINDOW_COLUMNS))
+        self.assertEqual([], self._projection(self.service, self.service.repository.daily_aggregates, self.DAILY_COLUMNS))
+
+    def test_a_malformed_observation_is_rejected_before_the_batch_touches_the_database(self):
+        batch = self._batch()
+        batch.append({
+            "configuration_name": "wg0", "peer_public_key": PUBLIC_KEY, "peer_name_snapshot": "laptop",
+            "tunnel_address": "10.8.0.2", "destination_address": "192.168.1.10", "protocol": "sctp",
+            "destination_port": 443, "decision": "forward_observed", "observed_at": BASE_TIME,
+        })
+
+        with self.assertRaises(AuditValidationError):
+            self.service.record_observations(batch)
+
+        self.assertEqual([], self.commits)
+        self.assertEqual([], self.begins)
+
+    def test_record_observation_shares_the_batch_write_path(self):
+        calls = []
+
+        def capture(observations):
+            calls.append(list(observations))
+            return len(observations)
+
+        with mock.patch.object(self.service.repository, "record_observations", side_effect=capture):
+            self.service.record_observation(observation())
+
+        self.assertEqual(1, len(calls))
+        self.assertEqual(1, len(calls[0]))
+        self.assertIsInstance(calls[0][0], AuditObservation)
 
 if __name__ == "__main__":
     unittest.main()

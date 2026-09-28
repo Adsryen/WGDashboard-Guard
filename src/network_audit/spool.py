@@ -6,10 +6,24 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import logging
 import sqlite3
-from typing import Callable
+from typing import Callable, Sequence
 
 from .validation import AuditObservation
+
+
+# Mirrors the audit service pragmas, deliberately as literals: importing them from service.py
+# would drag SQLAlchemy into a spool-only path, and tests open ":memory:" spools where WAL is
+# unavailable. The spool lives on the same filesystem as the audit database, so a stalled
+# rollback journal here blocks collection just as hard as it does upstream.
+SPOOL_BUSY_TIMEOUT_MS = 5000
+SPOOL_JOURNAL_MODE = "wal"
+SPOOL_JOURNAL_SIZE_LIMIT_BYTES = 4 * 1024 * 1024
+# Items are acknowledged by id list; keep each statement small enough that a future raise of the
+# flush batch size cannot approach SQLite's bind-variable ceiling.
+SPOOL_CHUNK_SIZE = 500
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -56,7 +70,42 @@ class AuditSpool:
             self.database_path.parent.mkdir(parents=True, exist_ok=True)
         self._connection = sqlite3.connect(str(self.database_path))
         self._connection.row_factory = sqlite3.Row
+        self.effective_pragmas = self._configure_sqlite()
         self._initialize()
+
+    def _configure_sqlite(self) -> dict[str, object]:
+        """Apply WAL plus a bounded busy wait, and report what the database actually accepted.
+
+        Every statement is individually non-fatal. A spool on a filesystem that cannot honour
+        WAL (shared memory unsupported) or an in-memory spool in tests must keep working on the
+        rollback journal rather than lose the only buffer between netlink and the audit database.
+        """
+        effective: dict[str, object] = {
+            "journal_mode": None, "busy_timeout": None, "journal_size_limit": None,
+        }
+        statements = (
+            ("busy_timeout", f"PRAGMA busy_timeout = {SPOOL_BUSY_TIMEOUT_MS}"),
+            ("journal_mode", f"PRAGMA journal_mode = {SPOOL_JOURNAL_MODE}"),
+            ("journal_size_limit", f"PRAGMA journal_size_limit = {SPOOL_JOURNAL_SIZE_LIMIT_BYTES}"),
+        )
+        for field, statement in statements:
+            try:
+                cursor = self._connection.execute(statement)
+                row = cursor.fetchone()
+                cursor.close()
+            except sqlite3.Error:
+                continue
+            # Read the value SQLite answers with instead of assuming the request took: journal_mode
+            # replies "memory" or "delete" when it declines WAL, and a log line claiming WAL for a
+            # database that never got it would send an operator after the wrong ghost.
+            effective[field] = row[0] if row is not None else None
+        LOGGER.info(
+            "network audit spool sqlite storage: journal_mode=%s busy_timeout=%s "
+            "journal_size_limit=%s path=%s",
+            effective["journal_mode"], effective["busy_timeout"], effective["journal_size_limit"],
+            self.database_path,
+        )
+        return effective
 
     def close(self) -> None:
         self._connection.close()
@@ -119,6 +168,44 @@ class AuditSpool:
                 """,
                 (self._isoformat(next_attempt_at), item_id),
             )
+
+    def acknowledge_many(self, item_ids: Sequence[int]) -> int:
+        """Delete every acknowledged id in one transaction and report how many left the spool."""
+        deleted = 0
+        for chunk in self._chunks(item_ids):
+            with self._connection:
+                cursor = self._connection.execute(
+                    "DELETE FROM AuditSpoolItems WHERE SpoolItemID IN (SELECT value FROM json_each(?))",
+                    (json.dumps(chunk),),
+                )
+                deleted += max(cursor.rowcount, 0)
+        return deleted
+
+    def retry_many(self, item_ids: Sequence[int], next_attempt_at: datetime) -> int:
+        """Reschedule a failed batch the way retry() reschedules one observation.
+
+        Attempts climbs for each item like its single-row counterpart: a reader of the spool table
+        cannot otherwise tell a batch that has been retried five times from one that never failed.
+        """
+        timestamp = self._isoformat(next_attempt_at)
+        rescheduled = 0
+        for chunk in self._chunks(item_ids):
+            with self._connection:
+                cursor = self._connection.execute(
+                    """
+                    UPDATE AuditSpoolItems
+                    SET Attempts = Attempts + 1, NextAttemptAt = ?
+                    WHERE SpoolItemID IN (SELECT value FROM json_each(?))
+                    """,
+                    (timestamp, json.dumps(chunk)),
+                )
+                rescheduled += max(cursor.rowcount, 0)
+        return rescheduled
+
+    @staticmethod
+    def _chunks(item_ids: Sequence[int]) -> list[list[int]]:
+        ids = [int(item_id) for item_id in item_ids]
+        return [ids[start:start + SPOOL_CHUNK_SIZE] for start in range(0, len(ids), SPOOL_CHUNK_SIZE)]
 
     def stats(self) -> SpoolStats:
         row = self._connection.execute(

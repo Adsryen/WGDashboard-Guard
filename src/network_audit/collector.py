@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import errno
 import importlib.util
+import logging
 import ipaddress
 import queue
 import socket
@@ -14,7 +15,8 @@ import struct
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Protocol
+from contextlib import contextmanager
+from typing import Any, Callable, Iterator, Mapping, Protocol, Sequence
 
 from .agent_protocol import AuditAgentConfig
 from .agent import DEFAULT_CONFIG_PATH, read_applied_config
@@ -28,8 +30,11 @@ from .health import (
     write_health_snapshot,
 )
 from .models import ConntrackEvent, FlowKey, NflogEvent
-from .spool import AuditSpool
+from .spool import AuditSpool, SpoolItem
 from .validation import AuditObservation, AuditValidationError
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -63,6 +68,15 @@ _DECISION_PREFIXES = {
 
 NETLINK_ENOBUFS = getattr(errno, "ENOBUFS", 105)
 NETLINK_OVERFLOW_ERROR = "netlink event buffer overflow"
+# The intake queue being full is the producer outpacing the writer, not a component failing.
+# Saying "collector failed" for it sent operators to look for a crash that never happened.
+BACKPRESSURE_ERROR = "audit intake queue overflow"
+# One fsync per flush instead of one per observation. Sized so a tick can drain a spool that
+# filled between two polls without the write lock being held long enough to starve readers.
+DEFAULT_FLUSH_BATCH = 400
+# Two producer threads can overflow the queue in the same tick; the warning is throttled because
+# an every-event line would bury the rest of journalctl during a burst.
+BACKPRESSURE_LOG_INTERVAL_SECONDS = 30.0
 
 
 def _align(length: int) -> int:
@@ -433,6 +447,7 @@ class AuditCollector:
         spool: AuditSpool,
         writer: Callable[[AuditObservation], None],
         *,
+        writer_many: Callable[[Sequence[AuditObservation]], None] | None = None,
         correlator: FlowCorrelator | None = None,
         health_path: str | Path | None = None,
         sync_status_path: str | Path | None = None,
@@ -459,6 +474,14 @@ class AuditCollector:
         self.last_write_failure_at: datetime | None = None
         self.last_error: str | None = None
         self.status = HealthStatus.STARTING
+        # Start of the current unhealthy episode. Stamped once on entry and deliberately not
+        # refreshed on later ticks: a sustained fault must not look seconds old forever, or the
+        # alert rule that waits for an episode to outlast a blip can never see it.
+        self.degraded_since_at: datetime | None = None
+        self.backpressure_events = 0
+        self.writer_many = writer_many
+        self._backpressure_lock = threading.Lock()
+        self._last_backpressure_log: float | None = None
 
     def handle_conntrack(self, event: ConntrackEvent) -> None:
         self.conntrack_events += 1
@@ -476,37 +499,98 @@ class AuditCollector:
         self._enqueue(observations, now=current_time)
         return len(observations)
 
-    def flush(self, now: datetime | None = None, limit: int = 100) -> int:
+    def flush(self, now: datetime | None = None, limit: int = DEFAULT_FLUSH_BATCH) -> int:
         current_time = self._current_time(now)
+        items = self.spool.due_items(now=current_time, limit=limit)
+        if not items:
+            # Nothing was due: the collector is not allowed to look healthy just because a tick
+            # had no work. An episode caused by overflow has to stay open until it is drained.
+            return 0
+        if self.writer_many is None:
+            persisted = self._flush_one_by_one(items, current_time)
+        else:
+            persisted = self._flush_batch(items, current_time)
+        # Recovery is "the backlog is gone", not "some rows made it". Half a spool still queued
+        # means intake is still outpaced, and promoting to healthy there would reset the episode
+        # clock every tick and keep a real overload permanently silent.
+        if persisted and self.status != HealthStatus.FAILED and self.spool.stats().records == 0:
+            self.status = HealthStatus.HEALTHY
+            self.last_error = None
+            self.degraded_since_at = None
+        return persisted
+
+    def _flush_batch(self, items: list[SpoolItem], current_time: datetime) -> int:
+        """Write the whole due batch in one transaction; the spool commits or rolls back as a unit."""
+        item_ids = [item.item_id for item in items]
+        try:
+            self.writer_many([item.observation for item in items])
+        except Exception:
+            self.spool.retry_many(item_ids, current_time + self.retry_delay)
+            self._note_write_failure(current_time)
+            return 0
+        self.spool.acknowledge_many(item_ids)
+        self.last_persisted_at = current_time
+        return len(items)
+
+    def _flush_one_by_one(self, items: list[SpoolItem], current_time: datetime) -> int:
         persisted = 0
-        for item in self.spool.due_items(now=current_time, limit=limit):
+        for item in items:
             try:
                 self.writer(item.observation)
             except Exception:
                 self.spool.retry(item.item_id, current_time + self.retry_delay)
-                self.write_failures += 1
-                # Monotonic since-start counter: the timestamp is what makes "failing now"
-                # distinguishable from "failed once, long ago" for every reader of the snapshot.
-                self.last_write_failure_at = current_time
-                self.last_error = "audit database unavailable"
-                self.status = HealthStatus.DEGRADED
+                self._note_write_failure(current_time)
                 break
             self.spool.acknowledge(item.item_id)
             self.last_persisted_at = current_time
             persisted += 1
-        if persisted and self.status != HealthStatus.FAILED:
-            self.status = HealthStatus.HEALTHY
-            self.last_error = None
         return persisted
 
-    def mark_failed(self, detail: str) -> None:
+    def _note_write_failure(self, current_time: datetime) -> None:
+        self.write_failures += 1
+        # Monotonic since-start counter: the timestamp is what makes "failing now"
+        # distinguishable from "failed once, long ago" for every reader of the snapshot.
+        self.last_write_failure_at = current_time
+        self.last_error = "audit database unavailable"
+        self.status = HealthStatus.DEGRADED
+        self._stamp_degraded_since(current_time)
+
+    def mark_failed(self, detail: str, now: datetime | None = None) -> None:
         self.status = HealthStatus.FAILED
         self.last_error = self._safe_error(detail)
+        self._stamp_degraded_since(self._current_time(now))
 
-    def mark_degraded(self, detail: str) -> None:
+    def mark_degraded(self, detail: str, now: datetime | None = None) -> None:
         if self.status != HealthStatus.FAILED:
             self.status = HealthStatus.DEGRADED
             self.last_error = self._safe_error(detail)
+            self._stamp_degraded_since(self._current_time(now))
+
+    def _stamp_degraded_since(self, current_time: datetime) -> None:
+        if self.degraded_since_at is None:
+            self.degraded_since_at = current_time
+
+    def note_backpressure(self, now: datetime | None = None) -> None:
+        """Account for an event the bounded intake queue could not accept.
+
+        Called from both producer threads, so the counter takes a lock - two threads overflowing
+        in the same tick otherwise lose one of the two increments and understate the drop.
+        """
+        with self._backpressure_lock:
+            self.backpressure_events += 1
+            now_monotonic = time.monotonic()
+            should_log = (
+                self._last_backpressure_log is None
+                or now_monotonic - self._last_backpressure_log >= BACKPRESSURE_LOG_INTERVAL_SECONDS
+            )
+            if should_log:
+                self._last_backpressure_log = now_monotonic
+        if should_log:
+            LOGGER.warning(
+                "network audit intake queue is full: dropped %s events since start",
+                self.backpressure_events,
+            )
+        self.mark_degraded(BACKPRESSURE_ERROR, now=now)
 
     def settle_netlink_overruns(self, cumulative: int) -> None:
         if cumulative < self._last_netlink_overruns:
@@ -525,6 +609,7 @@ class AuditCollector:
         ):
             self.status = HealthStatus.HEALTHY
             self.last_error = None
+            self.degraded_since_at = None
 
     def health_snapshot(self) -> HealthSnapshot:
         spool_stats = self.spool.stats()
@@ -555,6 +640,8 @@ class AuditCollector:
             config_sync_at=sync_status["updated_at"],
             config_sync_generation=sync_status["generation"],
             config_sync_error=sync_status["error"],
+            degraded_since_at=self.degraded_since_at,
+            backpressure_events=self.backpressure_events,
         )
 
     def write_health(self) -> HealthSnapshot:
@@ -588,6 +675,7 @@ class AuditCollector:
             "nflog unavailable",
             "collector configuration unavailable",
             NETLINK_OVERFLOW_ERROR,
+            BACKPRESSURE_ERROR,
         }
         if detail in known_failures:
             return detail
@@ -608,12 +696,28 @@ class _AuditServiceWriter:
         self._service: Any | None = None
 
     def __call__(self, observation: AuditObservation) -> None:
+        with self._connected() as service:
+            service.record_observation(observation)
+
+    def write_many(self, observations: Sequence[AuditObservation]) -> None:
+        if not observations:
+            return
+        with self._connected() as service:
+            service.record_observations(observations)
+
+    @contextmanager
+    def _connected(self):
+        """Hand out a live service and drop a broken one, whichever write shape the caller used.
+
+        Both paths must clear the cached service on the same failure: a stale handle after the
+        audit database moved would keep every later write failing forever.
+        """
         from .service import NetworkAuditService, NetworkAuditServiceError
 
         try:
             if self._service is None:
                 self._service = NetworkAuditService()
-            self._service.record_observation(observation)
+            yield self._service
         except NetworkAuditServiceError:
             self._service = None
             raise
@@ -652,6 +756,7 @@ class AuditCollectorRuntime:
         for worker in workers:
             worker.start()
         self.collector.status = HealthStatus.HEALTHY
+        self.collector.degraded_since_at = None
         next_maintenance = time.monotonic()
         try:
             while True:
@@ -709,7 +814,7 @@ class AuditCollectorRuntime:
                 try:
                     event_queue.put((source, event), timeout=0.1)
                 except queue.Full:
-                    self.collector.mark_degraded("collector failed")
+                    self.collector.note_backpressure()
         except Exception:
             try:
                 failures.put_nowait(None)
@@ -734,10 +839,12 @@ def run_collector(
     try:
         config = read_applied_config(config_path)
 
+        service_writer = _AuditServiceWriter()
         collector = AuditCollector(
             config,
             spool,
-            _AuditServiceWriter(),
+            service_writer,
+            writer_many=service_writer.write_many,
             health_path=health_path,
             sync_status_path=sync_status_path,
         )

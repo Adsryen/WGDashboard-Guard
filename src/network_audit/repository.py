@@ -5,7 +5,7 @@ from __future__ import annotations
 import calendar
 from datetime import date, datetime, timedelta, timezone
 import uuid
-from typing import Any
+from typing import Any, Sequence
 
 import sqlalchemy as db
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -171,25 +171,43 @@ class NetworkAuditRepository:
         }
 
     def record_observation(self, observation: AuditObservation) -> None:
-        values = self._observation_values(observation)
-        window_values = {
-            **values,
-            "ActivityWindowID": str(uuid.uuid4()),
-            "WindowStartedAt": observation.window_started_at,
-        }
-        daily_values = {
-            key: value for key, value in values.items() if key != "DestinationSortKey"
-        }
-        daily_values.update({
-            "DailyAggregateID": str(uuid.uuid4()),
-            "AggregateDate": observation.observed_at.date(),
-        })
-        with self.engine.begin() as connection:
-            self._upsert_window(connection, window_values)
-            self._upsert_daily_aggregate(connection, daily_values)
+        self.record_observations([observation])
 
-    def _upsert_window(self, connection: db.Connection, values: dict[str, Any]) -> None:
-        statement = sqlite_insert(self.activity_windows).values(**values)
+    def record_observations(self, observations: Sequence[AuditObservation]) -> int:
+        """Apply a whole batch inside one transaction and report how many rows were fed in.
+
+        Each observation used to commit on its own, so SQLite fsynced twice per observation and a
+        flush of a hundred of them held the write lock for seconds - long enough that the intake
+        queue overflowed and events were dropped. One transaction fsyncs once, and rows that share
+        a dimension conflict with each other the same way they would have against the table, so
+        the aggregation result is unchanged.
+        """
+        if not observations:
+            return 0
+        window_rows: list[dict[str, Any]] = []
+        daily_rows: list[dict[str, Any]] = []
+        for observation in observations:
+            values = self._observation_values(observation)
+            window_rows.append({
+                **values,
+                "ActivityWindowID": str(uuid.uuid4()),
+                "WindowStartedAt": observation.window_started_at,
+            })
+            daily_values = {
+                key: value for key, value in values.items() if key != "DestinationSortKey"
+            }
+            daily_values.update({
+                "DailyAggregateID": str(uuid.uuid4()),
+                "AggregateDate": observation.observed_at.date(),
+            })
+            daily_rows.append(daily_values)
+        with self.engine.begin() as connection:
+            self._upsert_window(connection, window_rows)
+            self._upsert_daily_aggregate(connection, daily_rows)
+        return len(window_rows)
+
+    def _upsert_window(self, connection: db.Connection, values: list[dict[str, Any]]) -> None:
+        statement = sqlite_insert(self.activity_windows).values(**values[0])
         excluded = statement.excluded
         update_values = {
             "FirstSeenAt": db.case((excluded.FirstSeenAt < self.activity_windows.c.FirstSeenAt, excluded.FirstSeenAt), else_=self.activity_windows.c.FirstSeenAt),
@@ -207,10 +225,10 @@ class NetworkAuditRepository:
                 self.activity_windows.c.Decision, self.activity_windows.c.WindowStartedAt,
             ],
             set_=update_values,
-        ))
+        ), values)
 
-    def _upsert_daily_aggregate(self, connection: db.Connection, values: dict[str, Any]) -> None:
-        statement = sqlite_insert(self.daily_aggregates).values(**values)
+    def _upsert_daily_aggregate(self, connection: db.Connection, values: list[dict[str, Any]]) -> None:
+        statement = sqlite_insert(self.daily_aggregates).values(**values[0])
         excluded = statement.excluded
         update_values = {
             "FirstSeenAt": db.case((excluded.FirstSeenAt < self.daily_aggregates.c.FirstSeenAt, excluded.FirstSeenAt), else_=self.daily_aggregates.c.FirstSeenAt),
@@ -228,7 +246,7 @@ class NetworkAuditRepository:
                 self.daily_aggregates.c.PortKey, self.daily_aggregates.c.Decision,
             ],
             set_=update_values,
-        ))
+        ), values)
 
     def _filtered_statement(self, query: AuditQuery) -> db.Select:
         conditions = [

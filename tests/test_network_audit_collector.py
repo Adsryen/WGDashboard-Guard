@@ -22,6 +22,7 @@ from network_audit.collector import (
     AuditCollectorRuntime,
     AdapterCapability,
     CollectorCapabilityError,
+    BACKPRESSURE_ERROR,
     NETLINK_ENOBUFS,
     NETLINK_OVERFLOW_ERROR,
     NflogSocketAdapter,
@@ -41,7 +42,7 @@ from network_audit.health import (
     write_health_snapshot,
 )
 from network_audit.models import ConntrackEvent, ConntrackEventType, FlowKey, NflogEvent
-from network_audit.spool import AuditSpool
+from network_audit.spool import SPOOL_CHUNK_SIZE, AuditSpool
 from network_audit.validation import AuditDecision, AuditObservation, AuditValidationError
 
 
@@ -884,6 +885,326 @@ class SettleNetlinkOverrunsTest(unittest.TestCase):
             finally:
                 spool.close()
 
+
+
+
+class SpoolBatchOperationTest(unittest.TestCase):
+    """Whole-batch acknowledgement: a tick either leaves the spool together or stays together."""
+
+    def test_effective_pragmas_report_the_journal_mode_the_database_actually_accepted(self):
+        # WAL does not exist for an in-memory database. Logging WAL for a spool that never got it
+        # would send an operator to the wrong database entirely.
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            spool = AuditSpool(pathlib.Path(temporary_directory) / "spool.db")
+            memory_spool = AuditSpool(":memory:")
+            try:
+                self.assertEqual("wal", spool.effective_pragmas["journal_mode"])
+                self.assertEqual(5000, spool.effective_pragmas["busy_timeout"])
+                self.assertEqual(4 * 1024 * 1024, spool.effective_pragmas["journal_size_limit"])
+                self.assertEqual("memory", memory_spool.effective_pragmas["journal_mode"])
+            finally:
+                spool.close()
+                memory_spool.close()
+
+    def test_acknowledge_many_removes_a_whole_batch_and_reports_the_count(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            spool = AuditSpool(pathlib.Path(temporary_directory) / "spool.db")
+            try:
+                ids = [
+                    spool.enqueue(observation(destination_address=f"198.51.100.{index}"), BASE_TIME).item_id
+                    for index in range(1, 6)
+                ]
+                self.assertEqual(5, spool.stats().records)
+
+                self.assertEqual(5, spool.acknowledge_many(ids))
+
+                self.assertEqual(0, spool.stats().records)
+                self.assertEqual(0, spool.acknowledge_many([]))
+            finally:
+                spool.close()
+
+    def test_acknowledge_many_chunks_id_lists_larger_than_the_chunk_size(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            spool = AuditSpool(pathlib.Path(temporary_directory) / "spool.db", max_records=3000)
+            try:
+                total = SPOOL_CHUNK_SIZE + 7
+                ids = [
+                    spool.enqueue(
+                        observation(destination_address=f"198.51.{index // 256}.{index % 256}"), BASE_TIME
+                    ).item_id
+                    for index in range(total)
+                ]
+
+                self.assertEqual(total, spool.acknowledge_many(ids))
+
+                self.assertEqual(0, spool.stats().records)
+            finally:
+                spool.close()
+
+    def test_acknowledge_many_ignores_ids_that_already_left_the_spool(self):
+        # Eviction can drop an item between reading it and acknowledging it. Deleting what is left
+        # and reporting the smaller count keeps the caller from reading the tick as a write failure.
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            spool = AuditSpool(pathlib.Path(temporary_directory) / "spool.db")
+            try:
+                kept = spool.enqueue(observation(destination_address="198.51.100.1"), BASE_TIME).item_id
+
+                self.assertEqual(1, spool.acknowledge_many([kept, 999_999]))
+
+                self.assertEqual(0, spool.stats().records)
+            finally:
+                spool.close()
+
+    def test_retry_many_reschedules_the_batch_and_counts_the_attempt(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            spool = AuditSpool(pathlib.Path(temporary_directory) / "spool.db")
+            try:
+                ids = [
+                    spool.enqueue(observation(destination_address=f"198.51.100.{index}"), BASE_TIME).item_id
+                    for index in range(1, 4)
+                ]
+                retry_time = BASE_TIME + timedelta(seconds=10)
+
+                self.assertEqual(3, spool.retry_many(ids, retry_time))
+
+                self.assertEqual([], spool.due_items(BASE_TIME + timedelta(seconds=9)))
+                self.assertEqual([1, 1, 1], [item.attempts for item in spool.due_items(retry_time)])
+                self.assertEqual(0, spool.retry_many([], retry_time))
+            finally:
+                spool.close()
+
+
+class CollectorBatchFlushTest(unittest.TestCase):
+    """The writer-many path: one transaction per tick, acknowledged as a unit."""
+
+    def test_batch_writer_receives_the_whole_due_batch_and_acknowledges_it(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            spool = AuditSpool(pathlib.Path(temporary_directory) / "spool.db")
+            try:
+                for index in range(1, 6):
+                    spool.enqueue(observation(destination_address=f"198.51.100.{index}"), BASE_TIME)
+                received = []
+                collector = AuditCollector(
+                    audit_config(), spool, lambda _item: None,
+                    writer_many=received.extend, now=BASE_TIME,
+                )
+
+                self.assertEqual(5, collector.flush(BASE_TIME))
+
+                self.assertEqual(5, len(received))
+                self.assertEqual(0, spool.stats().records)
+                self.assertEqual(0, collector.write_failures)
+                self.assertEqual(HealthStatus.HEALTHY, collector.status)
+            finally:
+                spool.close()
+
+    def test_a_failed_batch_is_rescheduled_whole_without_acknowledging_any_of_it(self):
+        # The service rolls a batch back as a unit, so the spool has to keep all of it. Acknowledging
+        # the rows that "were already sent" would lose them for good on the next replay.
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            spool = AuditSpool(pathlib.Path(temporary_directory) / "spool.db")
+            try:
+                for index in range(1, 4):
+                    spool.enqueue(observation(destination_address=f"198.51.100.{index}"), BASE_TIME)
+                attempts = []
+
+                def failing_writer_many(batch):
+                    attempts.append(len(batch))
+                    raise RuntimeError("database unavailable")
+
+                collector = AuditCollector(
+                    audit_config(), spool, lambda _item: None,
+                    writer_many=failing_writer_many, retry_delay=timedelta(seconds=1), now=BASE_TIME,
+                )
+
+                self.assertEqual(0, collector.flush(BASE_TIME + timedelta(seconds=5)))
+
+                self.assertEqual([3], attempts)
+                self.assertEqual(1, collector.write_failures)
+                self.assertEqual(3, spool.stats().records)
+                self.assertEqual(HealthStatus.DEGRADED, collector.status)
+                self.assertEqual([], spool.due_items(BASE_TIME + timedelta(seconds=5)))
+                self.assertEqual(3, len(spool.due_items(BASE_TIME + timedelta(seconds=6))))
+            finally:
+                spool.close()
+
+    def test_an_empty_spool_never_reaches_the_writer(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            spool = AuditSpool(pathlib.Path(temporary_directory) / "spool.db")
+            try:
+                def exploding(batch):
+                    raise AssertionError("an empty tick must not call the writer")
+
+                collector = AuditCollector(
+                    audit_config(), spool, lambda _item: None, writer_many=exploding, now=BASE_TIME,
+                )
+
+                self.assertEqual(0, collector.flush(BASE_TIME))
+            finally:
+                spool.close()
+
+    def test_a_good_writer_leaves_the_collector_without_a_write_failure(self):
+        # The one-row-per-transaction path stays as the fallback, so it needs the same outcome.
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            spool = AuditSpool(pathlib.Path(temporary_directory) / "spool.db")
+            try:
+                for index in range(1, 4):
+                    spool.enqueue(observation(destination_address=f"198.51.100.{index}"), BASE_TIME)
+                received = []
+                collector = AuditCollector(
+                    audit_config(), spool, received.append, now=BASE_TIME,
+                )
+
+                self.assertEqual(3, collector.flush(BASE_TIME))
+
+                self.assertEqual(3, len(received))
+                self.assertEqual(0, collector.write_failures)
+                self.assertEqual(HealthStatus.HEALTHY, collector.status)
+            finally:
+                spool.close()
+
+    def test_the_batch_is_written_through_the_service_in_a_single_call(self):
+        received = []
+
+        class WorkingService:
+            def record_observations(self, batch):
+                received.append(list(batch))
+
+        with mock.patch("network_audit.service.NetworkAuditService", return_value=WorkingService()):
+            _AuditServiceWriter().write_many([observation(), observation(destination_address="198.51.100.9")])
+
+        self.assertEqual(1, len(received))
+        self.assertEqual(2, len(received[0]))
+
+    def test_the_service_writer_drops_a_broken_handle_on_a_batch_failure_too(self):
+        from network_audit.service import NetworkAuditServiceError
+
+        class FailingService:
+            def record_observations(self, batch):
+                raise NetworkAuditServiceError("audit database is unavailable")
+
+        with mock.patch("network_audit.service.NetworkAuditService", return_value=FailingService()) as service:
+            writer = _AuditServiceWriter()
+            with self.assertRaises(NetworkAuditServiceError):
+                writer.write_many([observation()])
+
+        self.assertIsNone(writer._service)
+        self.assertEqual(1, service.call_count)
+
+
+class CollectorEpisodeClockTest(unittest.TestCase):
+    """How long the collector has been unhealthy - the only thing a debounce can act on."""
+
+    def failing_collector(self, spool):
+        return AuditCollector(
+            audit_config(), spool, lambda _item: None,
+            writer_many=lambda batch: (_ for _ in ()).throw(RuntimeError("database unavailable")),
+            retry_delay=timedelta(seconds=1), now=BASE_TIME,
+        )
+
+    def test_the_episode_clock_stamps_the_first_bad_tick_and_never_moves_it(self):
+        # Re-stamping every tick would make a fault that has run for an hour look five seconds old,
+        # and the alert rule that waits for an episode to outlast a blip could never fire.
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            spool = AuditSpool(pathlib.Path(temporary_directory) / "spool.db")
+            try:
+                collector = self.failing_collector(spool)
+                spool.enqueue(observation(), BASE_TIME)
+
+                collector.flush(BASE_TIME + timedelta(seconds=5))
+                collector.flush(BASE_TIME + timedelta(seconds=30))
+
+                self.assertEqual(BASE_TIME + timedelta(seconds=5), collector.degraded_since_at)
+                self.assertEqual(2, collector.write_failures)
+                self.assertEqual(
+                    BASE_TIME + timedelta(seconds=5), collector.health_snapshot().degraded_since_at
+                )
+            finally:
+                spool.close()
+
+    def test_the_episode_clock_clears_only_once_the_backlog_is_actually_gone(self):
+        # A partial drain must not reset the clock: under real overload every tick persists rows, so
+        # "some rows made it" would keep the collector flipping healthy/degraded and silence a fault
+        # that is still dropping events.
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            spool = AuditSpool(pathlib.Path(temporary_directory) / "spool.db")
+            try:
+                for index in range(1, 6):
+                    spool.enqueue(observation(destination_address=f"198.51.100.{index}"), BASE_TIME)
+                collector = AuditCollector(
+                    audit_config(), spool, lambda _item: None,
+                    writer_many=lambda batch: None, now=BASE_TIME,
+                )
+                collector.mark_degraded(BACKPRESSURE_ERROR, now=BASE_TIME)
+
+                self.assertEqual(2, collector.flush(BASE_TIME + timedelta(seconds=5), limit=2))
+                self.assertEqual(BASE_TIME, collector.degraded_since_at)
+                self.assertEqual(HealthStatus.DEGRADED, collector.status)
+
+                self.assertEqual(3, collector.flush(BASE_TIME + timedelta(seconds=10)))
+                self.assertIsNone(collector.degraded_since_at)
+                self.assertEqual(HealthStatus.HEALTHY, collector.status)
+            finally:
+                spool.close()
+
+    def test_backpressure_counts_drops_and_names_the_real_cause(self):
+        # "collector failed" for a full intake queue sent operators hunting a crash that never
+        # happened; the snapshot has to say which of the two it is.
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            spool = AuditSpool(pathlib.Path(temporary_directory) / "spool.db")
+            try:
+                collector = AuditCollector(audit_config(), spool, lambda _item: None, now=BASE_TIME)
+
+                collector.note_backpressure(now=BASE_TIME)
+                collector.note_backpressure(now=BASE_TIME + timedelta(seconds=1))
+
+                snapshot = collector.health_snapshot()
+                self.assertEqual(2, snapshot.backpressure_events)
+                self.assertEqual(BACKPRESSURE_ERROR, snapshot.last_error)
+                self.assertEqual(HealthStatus.DEGRADED, snapshot.status)
+                self.assertEqual(BASE_TIME, snapshot.degraded_since_at)
+                self.assertEqual(0, snapshot.write_failures)
+            finally:
+                spool.close()
+
+    def test_the_episode_clock_survives_the_snapshot_file(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            spool = AuditSpool(pathlib.Path(temporary_directory) / "spool.db")
+            health_path = pathlib.Path(temporary_directory) / "health.json"
+            try:
+                collector = AuditCollector(
+                    audit_config(), spool, lambda _item: None, health_path=health_path, now=BASE_TIME,
+                )
+                collector.note_backpressure(now=BASE_TIME + timedelta(seconds=3))
+                snapshot = collector.write_health()
+
+                self.assertEqual(snapshot, read_health_snapshot(health_path))
+                payload = json.loads(health_path.read_text(encoding="utf-8"))
+                self.assertEqual(1, payload["backpressure_events"])
+                self.assertEqual(
+                    (BASE_TIME + timedelta(seconds=3)).isoformat(), payload["degraded_since_at"]
+                )
+            finally:
+                spool.close()
+
+    def test_a_snapshot_from_the_previous_collector_still_reads(self):
+        # The collector and the alert runner are deployed separately, so a reader that rejects
+        # yesterday's payload would raise a collector_health alert on every poll during a rollout.
+        legacy = HealthSnapshot(HealthStatus.DEGRADED, BASE_TIME, last_error=BACKPRESSURE_ERROR).to_payload()
+        del legacy["degraded_since_at"]
+        del legacy["backpressure_events"]
+
+        parsed = HealthSnapshot.from_payload(legacy)
+
+        self.assertIsNone(parsed.degraded_since_at)
+        self.assertEqual(0, parsed.backpressure_events)
+        self.assertEqual(BACKPRESSURE_ERROR, parsed.last_error)
+
+    def test_backpressure_events_must_be_a_zero_or_greater_integer(self):
+        for invalid in (-1, "3", True, None):
+            with self.subTest(backpressure_events=invalid):
+                with self.assertRaises(AuditValidationError):
+                    HealthSnapshot(HealthStatus.HEALTHY, BASE_TIME, backpressure_events=invalid)
 
 if __name__ == "__main__":
     unittest.main()

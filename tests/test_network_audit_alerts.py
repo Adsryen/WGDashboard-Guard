@@ -15,6 +15,7 @@ try:
         AlertConfigurationError,
         AlertEvent,
         NetworkAuditAlertRunner,
+        DEFAULT_HEALTH_DEGRADED_SUSTAIN,
         DEFAULT_STORAGE_WRITE_RECENCY,
         _alert_body,
         _alert_detail,
@@ -367,6 +368,108 @@ class NetworkAuditAlertCoreTest(unittest.TestCase):
         self.assertTrue(configuration.delivery_enabled)
         self.assertEqual(30, configuration.cooldown_minutes)
 
+
+
+
+@unittest.skipIf(db is None, "SQLAlchemy is required for network audit alert tests")
+class HealthDegradedDebounceTest(unittest.TestCase):
+    """A degraded reading must survive longer than a scheduling blip before it becomes an email."""
+
+    def setUp(self):
+        self.temporary_directory = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.temporary_directory.name)
+        self.service = NetworkAuditService(self.root / "audit.db")
+        self.health_path = self.root / "health.json"
+
+    def tearDown(self):
+        self.service.engine.dispose()
+        self.temporary_directory.cleanup()
+
+    def publish(self, snapshot, modified_at=None):
+        write_health_snapshot(self.health_path, snapshot)
+        stamp = (modified_at or BASE_TIME).timestamp()
+        os.utime(self.health_path, (stamp, stamp))
+
+    def degraded(self, episode_age):
+        return HealthSnapshot(
+            HealthStatus.DEGRADED, BASE_TIME - timedelta(hours=1),
+            degraded_since_at=BASE_TIME - episode_age, last_error="audit database unavailable",
+        )
+
+    def test_a_blip_is_read_but_not_mailed(self):
+        self.publish(self.degraded(timedelta(seconds=30)))
+        self.assertEqual([], evaluate_health_snapshot(self.health_path, now=BASE_TIME))
+
+    def test_an_episode_older_than_the_window_alerts_once(self):
+        self.publish(self.degraded(DEFAULT_HEALTH_DEGRADED_SUSTAIN))
+        events = evaluate_health_snapshot(self.health_path, now=BASE_TIME)
+        self.assertEqual(1, len(events))
+        self.assertEqual("collector status is degraded (audit database unavailable)", events[0].detail)
+
+    def test_the_detail_stays_byte_identical_so_the_cooldown_key_does_not_move(self):
+        # Deduplication keys on the detail text. Writing "degraded for 137s" into it would hand the
+        # runner a brand-new alert every poll and undo the cooldown entirely.
+        self.publish(self.degraded(timedelta(minutes=10)))
+        first = evaluate_health_snapshot(self.health_path, now=BASE_TIME)
+        second = evaluate_health_snapshot(self.health_path, now=BASE_TIME + timedelta(minutes=1))
+        self.assertEqual([event.detail for event in first], [event.detail for event in second])
+
+    def test_a_snapshot_without_an_episode_clock_alerts_immediately(self):
+        # An older collector leaves the field unset. Silence because we cannot measure a duration is
+        # how an outage becomes invisible, so the unknown has to fall on the loud side.
+        legacy = self.degraded(timedelta(seconds=1)).to_payload()
+        del legacy["degraded_since_at"]
+        write_health_snapshot(self.health_path, HealthSnapshot.from_payload(
+            {**legacy, "degraded_since_at": None}
+        ))
+        self.assertEqual(1, len(evaluate_health_snapshot(self.health_path, now=BASE_TIME)))
+
+    def test_a_missing_episode_timestamp_alerts_even_when_the_collector_is_failed(self):
+        self.publish(HealthSnapshot(HealthStatus.FAILED, BASE_TIME - timedelta(hours=1), last_error="collector failed"))
+        events = evaluate_health_snapshot(self.health_path, now=BASE_TIME)
+        self.assertEqual(["collector_health"], [event.identity for event in events])
+
+    def test_staleness_is_never_delayed_by_the_debounce(self):
+        self.publish(self.degraded(timedelta(seconds=5)), modified_at=BASE_TIME - timedelta(minutes=6))
+        events = evaluate_health_snapshot(self.health_path, now=BASE_TIME)
+        self.assertEqual(["health snapshot is stale"], [event.detail for event in events])
+
+    def test_degraded_sustain_must_be_a_positive_timedelta(self):
+        self.publish(HealthSnapshot(HealthStatus.HEALTHY, BASE_TIME))
+        for invalid in (timedelta(0), timedelta(minutes=-1), "PT2M", None):
+            with self.subTest(degraded_sustain=invalid):
+                with self.assertRaises(ValueError):
+                    evaluate_health_snapshot(self.health_path, now=BASE_TIME, degraded_sustain=invalid)
+
+    def test_the_runner_mails_a_sustained_episode_and_stays_quiet_on_a_blip(self):
+        blip = NetworkAuditAlertRunner(
+            self.service,
+            configuration_provider=lambda: AlertConfiguration(
+                alerts_enabled=True, recipient="alerts@example.com", alert_tested_at=BASE_TIME,
+                alert_tested_recipient="alerts@example.com", alert_tested_smtp_ready=True,
+            ),
+            health_path=self.health_path, email_sender_factory=lambda: FakeMailer(),
+            health_timeout=timedelta(days=1),
+        )
+        self.publish(self.degraded(timedelta(seconds=10)))
+        self.assertEqual(0, blip.run_once(BASE_TIME).claims_created)
+
+        self.publish(self.degraded(timedelta(minutes=3)))
+        sustained = NetworkAuditAlertRunner(
+            self.service,
+            configuration_provider=blip.configuration_provider,
+            health_path=self.health_path, email_sender_factory=lambda: FakeMailer(),
+            health_timeout=timedelta(days=1),
+        )
+        result = sustained.run_once(BASE_TIME + timedelta(minutes=1))
+        self.assertEqual(1, result.claims_created)
+        self.assertEqual(1, result.deliveries_succeeded)
+
+    def test_the_backpressure_reason_translates_instead_of_dumping_english(self):
+        from network_audit.collector import BACKPRESSURE_ERROR
+
+        detail = f"collector status is degraded ({BACKPRESSURE_ERROR})"
+        self.assertEqual("采集器状态：降级，最后错误：审计事件摄入队列已满，事件被丢弃", _alert_detail(detail))
 
 if __name__ == "__main__":
     unittest.main()

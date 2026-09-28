@@ -61,6 +61,11 @@ class HealthSnapshot:
     config_sync_at: datetime | None = None
     config_sync_generation: int = 0
     config_sync_error: str | None = None
+    # When the collector entered degraded/failed. Alert rules need it to tell a transient
+    # backpressure blip apart from a fault that is still present; null means "not degraded".
+    degraded_since_at: datetime | None = None
+    # Events dropped by producers because the bounded intake queue was full (since start).
+    backpressure_events: int = 0
 
     def __post_init__(self) -> None:
         try:
@@ -89,11 +94,14 @@ class HealthSnapshot:
             raise AuditValidationError("config_sync_error must be null or a string up to 255 characters")
         object.__setattr__(self, "config_sync_status", config_sync_status)
         object.__setattr__(self, "config_sync_at", _timestamp(self.config_sync_at, "config_sync_at"))
+        object.__setattr__(
+            self, "degraded_since_at", _timestamp(self.degraded_since_at, "degraded_since_at")
+        )
         object.__setattr__(self, "config_sync_error", self.config_sync_error)
         for field in (
             "spool_records", "spool_bytes", "dropped_records", "nflog_events", "conntrack_events",
             "correlation_timeouts", "incomplete_flows", "netlink_overruns", "write_failures", "config_generation",
-            "config_sync_generation",
+            "config_sync_generation", "backpressure_events",
         ):
             object.__setattr__(self, field, _counter(getattr(self, field), field))
 
@@ -119,6 +127,8 @@ class HealthSnapshot:
             "config_sync_at": _isoformat(self.config_sync_at),
             "config_sync_generation": self.config_sync_generation,
             "config_sync_error": self.config_sync_error,
+            "degraded_since_at": _isoformat(self.degraded_since_at),
+            "backpressure_events": self.backpressure_events,
         }
 
     @classmethod
@@ -131,7 +141,7 @@ class HealthSnapshot:
             "netlink_overruns",
             "write_failures", "last_write_failure_at", "last_error", "config_generation", "config_sync_status",
             "config_sync_at",
-            "config_sync_generation", "config_sync_error",
+            "config_sync_generation", "config_sync_error", "degraded_since_at", "backpressure_events",
         }
         unknown_fields = set(payload) - expected_fields
         if unknown_fields:

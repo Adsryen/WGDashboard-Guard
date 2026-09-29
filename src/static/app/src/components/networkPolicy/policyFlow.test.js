@@ -17,7 +17,7 @@ import {
 
 const managedPolicy = () => ({
 	managed: true,
-	groups: [{destination: "192.168.0.117/32", protocol: "tcp", allPorts: true, ports: []}]
+	groups: [{destination: "192.0.2.53/32", protocol: "tcp", allPorts: true, ports: []}]
 });
 const disabledPolicy = () => ({managed: false, groups: []});
 const invalidPolicy = () => ({

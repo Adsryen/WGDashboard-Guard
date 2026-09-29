@@ -540,7 +540,7 @@ export default {
 				<fieldset :disabled="!policy.managed || !canManage" class="policy-rules-fieldset">
 				<div v-for="(group, groupIndex) in policy.groups" :key="group.uid" class="policy-target-group">
 					<div class="policy-target-group-head">
-						<input class="form-control policy-dest-input" :class="{'is-invalid': groupError(groupIndex)}" v-model.trim="group.destination" placeholder="192.168.0.117/32" :aria-label="GetLocale('Destination IP or CIDR')" @blur="markTouched(group)">
+						<input class="form-control policy-dest-input" :class="{'is-invalid': groupError(groupIndex)}" v-model.trim="group.destination" placeholder="192.0.2.53/32" :aria-label="GetLocale('Destination IP or CIDR')" @blur="markTouched(group)">
 						<select class="form-select policy-proto-select" :aria-label="GetLocale('Protocol')" v-model="group.protocol" @change="onProtocolChange(group)"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="icmp">ICMP</option></select>
 						<label v-if="group.protocol !== 'icmp'" class="form-check m-0 policy-allports-check" :title="GetLocale('Allow every port on this destination')">
 							<input class="form-check-input" type="checkbox" v-model="group.allPorts" @change="onAllPortsChange(group)">

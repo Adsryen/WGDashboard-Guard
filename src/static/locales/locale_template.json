@@ -359,6 +359,7 @@
 	"No available IP containing": "",
 	"No backup yet, click the button above to create backup\\.": "",
 	"No current Peer binding exists for this policy": "",
+	"Peer access is restricted; its policy is kept and applies again after access is restored": "",
 	"No destination is allowed. Applying this policy denies all forwarded traffic for this Peer.": "",
 	"No destination is allowed\\. Applying this policy denies all forwarded traffic for this Peer\\.": "",
 	"No explicit destination rules": "",

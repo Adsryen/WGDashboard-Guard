@@ -96,10 +96,14 @@ class NetworkPolicyService:
         self.agent_client = agent_client or PolicyAgentClient()
 
     @staticmethod
-    def actor_from_session(session_id: str | None) -> str:
-        if not session_id:
+    def actor_from_session(username: str | None) -> str:
+        # Store the dashboard username itself so the policy history is readable.
+        # Revisions written by older builds stored a hash; dashboard.py maps those
+        # legacy values back to the current username when the details are served.
+        value = str(username or "").strip()
+        if not value:
             return "dashboard-session:unknown"
-        return f"dashboard-session:{hashlib.sha256(session_id.encode('utf-8')).hexdigest()[:16]}"
+        return value[:128]
 
     def capabilities(self) -> dict[str, Any]:
         return self.agent_client.request("capabilities")

@@ -256,6 +256,7 @@ class NetworkPolicyRepository:
                     "hash": row["PolicyHash"],
                     "policy": self._deserialize(row["PolicyJson"]).to_payload(),
                     "created_at": row["CreatedAt"],
+                    "actor": row["Actor"],
                     "error": row["ErrorSummary"],
                 }
                 for row in revisions

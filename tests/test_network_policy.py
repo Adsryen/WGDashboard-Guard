@@ -798,6 +798,7 @@ class NetworkPolicyServiceTest(unittest.TestCase):
         details = self.service.details("wg0", PUBLIC_KEY, "10.8.0.2")
 
         self.assertEqual(validate_policy(original).to_payload(), details["revisions"][0]["policy"])
+        self.assertEqual("test-actor", details["revisions"][0]["actor"])
 
     def test_runtime_sync_applies_only_complete_managed_bound_policy_set(self):
         first = policy_payload()

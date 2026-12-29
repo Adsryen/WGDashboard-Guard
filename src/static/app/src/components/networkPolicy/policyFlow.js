@@ -22,8 +22,8 @@ export const POLICY_FLOW_LOCALE_KEYS = [
 	"Not configured",
 	"Applied",
 	"Disabled",
-	"Save changes",
-	"Apply changes",
+	"Preview rules",
+	"Apply rules",
 	"Confirm disable",
 	"Editing does not change forwarding access. Review the change, then confirm application.",
 	"Editing does not change forwarding access. Review the change, then confirm disabling access control.",
@@ -71,9 +71,9 @@ export const canSubmitPolicyChange = ({step = "review", canManage, canReview, pr
 
 /** Label/icon of the single primary button, per step (generate the preview first, then confirm). */
 export const primaryAction = (policy, previewRequired) => {
-	if (previewRequired) return {label: "Save changes", icon: "bi bi-save"};
+	if (previewRequired) return {label: "Preview rules", icon: "bi bi-eye"};
 	return isManaged(policy)
-		? {label: "Apply changes", icon: "bi bi-shield-check"}
+		? {label: "Apply rules", icon: "bi bi-shield-check"}
 		: {label: "Confirm disable", icon: "bi bi-shield-x"};
 };
 

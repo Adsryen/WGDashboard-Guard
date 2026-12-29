@@ -45,9 +45,9 @@ test("an enabled policy still needs valid destination groups", () => {
 });
 
 test("the primary button names the step it performs", () => {
-	assert.deepEqual(primaryAction(managedPolicy(), true), {label: "Save changes", icon: "bi bi-save"});
-	assert.deepEqual(primaryAction(disabledPolicy(), true), {label: "Save changes", icon: "bi bi-save"});
-	assert.deepEqual(primaryAction(managedPolicy(), false), {label: "Apply changes", icon: "bi bi-shield-check"});
+	assert.deepEqual(primaryAction(managedPolicy(), true), {label: "Preview rules", icon: "bi bi-eye"});
+	assert.deepEqual(primaryAction(disabledPolicy(), true), {label: "Preview rules", icon: "bi bi-eye"});
+	assert.deepEqual(primaryAction(managedPolicy(), false), {label: "Apply rules", icon: "bi bi-shield-check"});
 	assert.deepEqual(primaryAction(disabledPolicy(), false), {label: "Confirm disable", icon: "bi bi-shield-x"});
 });
 

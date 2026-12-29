@@ -599,6 +599,15 @@ class NetworkAuditApiTest(unittest.TestCase):
         self.assertEqual(200, summary_response.status_code)
         self.assertEqual(1, summary_response.get_json()["data"]["window_count"])
 
+    def test_collector_logs_require_dashboard_admin_session(self):
+        unauthorized = self.client.get("/api/networkAudit/collector/logs")
+        self.assertEqual(401, unauthorized.status_code)
+        self.assertIsNone(unauthorized.get_json()["data"])
+
+        api_key = self._api_key_client().get("/api/networkAudit/collector/logs")
+        self.assertEqual(401, api_key.status_code)
+        self.assertIsNone(api_key.get_json()["data"])
+
     def test_query_returns_400_for_invalid_filters_and_503_when_database_fails(self):
         bad_query = self._admin_client().post("/api/networkAudit/query", json={"page_size": 500})
         self.assertEqual(400, bad_query.status_code)

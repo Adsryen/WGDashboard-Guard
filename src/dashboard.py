@@ -1242,6 +1242,67 @@ def _network_audit_alert_update(payload: object) -> dict:
     return _network_audit_alert_config()
 
 
+_NETWORK_AUDIT_COLLECTOR_SERVICE = "wgd-network-audit-collector.service"
+_NETWORK_AUDIT_COLLECTOR_LOG_LINES = 200
+_NETWORK_AUDIT_COLLECTOR_LOG_TIMEOUT_SECONDS = 5
+
+
+def _network_audit_collector_logs() -> dict:
+    """Read a bounded tail of the collector journal without invoking a shell."""
+    command = [
+        "journalctl",
+        "-u", _NETWORK_AUDIT_COLLECTOR_SERVICE,
+        "-n", str(_NETWORK_AUDIT_COLLECTOR_LOG_LINES),
+        "--no-pager",
+        "-o", "short-iso",
+    ]
+    try:
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=_NETWORK_AUDIT_COLLECTOR_LOG_TIMEOUT_SECONDS,
+            check=False,
+            shell=False,
+        )
+    except FileNotFoundError:
+        return {
+            "service": _NETWORK_AUDIT_COLLECTOR_SERVICE,
+            "lines": [],
+            "available": False,
+            "message": "journalctl is not available on this host.",
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "service": _NETWORK_AUDIT_COLLECTOR_SERVICE,
+            "lines": [],
+            "available": False,
+            "message": "Reading the collector journal timed out.",
+        }
+    except (OSError, subprocess.SubprocessError):
+        return {
+            "service": _NETWORK_AUDIT_COLLECTOR_SERVICE,
+            "lines": [],
+            "available": False,
+            "message": "The collector journal could not be read.",
+        }
+
+    lines = [line for line in (completed.stdout or "").splitlines() if line.strip()]
+    if completed.returncode != 0:
+        errors = [line for line in (completed.stderr or "").splitlines() if line.strip()]
+        return {
+            "service": _NETWORK_AUDIT_COLLECTOR_SERVICE,
+            "lines": lines,
+            "available": False,
+            "message": errors[-1] if errors else "The collector journal could not be read.",
+        }
+    return {
+        "service": _NETWORK_AUDIT_COLLECTOR_SERVICE,
+        "lines": lines,
+        "available": True,
+    }
+
+
 def _network_audit_health() -> dict:
     try:
         snapshot = read_health_snapshot(_NETWORK_AUDIT_HEALTH_PATH)
@@ -1317,6 +1378,23 @@ def API_NetworkAuditHealth() -> ResponseObject:
     if unauthorized_response is not None:
         return unauthorized_response
     return ResponseObject(data=_network_audit_health())
+
+
+@app.get(f'{APP_PREFIX}/api/networkAudit/collector/logs')
+def API_NetworkAuditCollectorLogs() -> ResponseObject:
+    unauthorized_response = _network_audit_admin_response()
+    if unauthorized_response is not None:
+        return unauthorized_response
+    try:
+        return ResponseObject(data=_network_audit_collector_logs())
+    except Exception:
+        app.logger.exception("Network audit collector journal could not be read")
+        return ResponseObject(data={
+            "service": _NETWORK_AUDIT_COLLECTOR_SERVICE,
+            "lines": [],
+            "available": False,
+            "message": "The collector journal could not be read.",
+        })
 
 
 @app.get(f'{APP_PREFIX}/api/networkAudit/alerts/config')
@@ -1470,9 +1548,16 @@ def API_NetworkPolicySync() -> ResponseObject:
 def API_NetworkPolicyGet() -> ResponseObject:
     try:
         payload, _ = _network_policy_payload_from_request()
-        return ResponseObject(data=NetworkPolicyManager.details(
+        details = NetworkPolicyManager.details(
             payload["configuration_name"], payload["peer_public_key"], payload["tunnel_address"]
-        ))
+        )
+        username = str(session.get("username") or "").strip()
+        if username:
+            legacy_actor = f"dashboard-session:{hashlib.sha256(username.encode('utf-8')).hexdigest()[:16]}"
+            for revision in details.get("revisions", []):
+                if revision.get("actor") == legacy_actor:
+                    revision["actor"] = username
+        return ResponseObject(data=details)
     except PolicyValidationError as error:
         return ResponseObject(False, str(error), status_code=400)
 

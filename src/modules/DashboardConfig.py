@@ -12,7 +12,7 @@ from .Utilities import (GetRemoteEndpoint, ValidateDNSAddress)
 from .DashboardAPIKey import DashboardAPIKey
 
 class DashboardConfig:
-    DashboardVersion = 'v4.3.3'
+    DashboardVersion = 'v4.3.5'
     ConfigurationPath = os.getenv('CONFIGURATION_PATH', '.')
     ConfigurationFilePath = os.path.join(ConfigurationPath, 'wg-dashboard.ini')
 
@@ -53,7 +53,8 @@ class DashboardConfig:
                 "peer_display_mode": "grid",
                 "remote_endpoint": GetRemoteEndpoint(),
                 "peer_MTU": "1420",
-                "peer_keep_alive": "21"
+                "peer_keep_alive": "21",
+                "peer_preshared_key_default": "false"
             },
             "Other": {
                 "welcome_session": "true"
@@ -109,7 +110,6 @@ class DashboardConfig:
         self.dbMetadata = db.MetaData()
         self.__createAPIKeyTable()
         self.DashboardAPIKeys = self.__getAPIKeys()
-        self.APIAccessed = False
         self.SetConfig("Server", "version", DashboardConfig.DashboardVersion)
 
     def EnsureDatabaseIntegrity(self, wireguardConfigurations):
@@ -156,7 +156,9 @@ class DashboardConfig:
 
                     for col_name, col_type in expected_columns.items():
                         if col_name not in existing_columns:
-                            type_str = col_type().compile(dialect=self.engine.dialect)
+                            type_str = (
+                                col_type if isinstance(col_type, db.types.TypeEngine) else col_type()
+                            ).compile(dialect=self.engine.dialect)
                             current_app.logger.info(f"Adding missing column '{col_name}' to table '{table_name}'")
                             preparer = self.engine.dialect.identifier_preparer
                             quoted_table = preparer.quote_identifier(table_name)
@@ -165,10 +167,10 @@ class DashboardConfig:
 
     def getConnectionString(self, database) -> str or None:
         sqlitePath = os.path.join(DashboardConfig.ConfigurationPath, "db")
-        
+
         if not os.path.isdir(sqlitePath):
             os.mkdir(sqlitePath)
-        
+
         if self.GetConfig("Database", "type")[1] == "postgresql":
             cn = f'postgresql+psycopg2://{self.GetConfig("Database", "username")[1]}:{self.GetConfig("Database", "password")[1]}@{self.GetConfig("Database", "host")[1]}/{database}'
         elif self.GetConfig("Database", "type")[1] == "mysql":

@@ -3,7 +3,6 @@ WireGuard Configuration
 """
 from typing import Any
 
-import jinja2
 import sqlalchemy, random, shutil, configparser, ipaddress, os, subprocess, time, re, uuid, psutil, traceback
 from zipfile import ZipFile
 from datetime import datetime, timedelta
@@ -21,7 +20,8 @@ from .Utilities import StringToBoolean, \
     ValidateDNSAddress, \
     ValidateEndpointAllowedIPs, \
     CheckAddress, \
-    CheckPeerKey
+    CheckPeerKey, \
+    RenderSandboxedTemplate
 from .WireguardConfigurationInfo import WireguardConfigurationInfo, PeerGroupsClass
 from .DashboardWebHooks import DashboardWebHooks
 
@@ -91,6 +91,7 @@ class WireguardConfiguration:
             else:
                 self.createDatabase()
 
+            self.__fillEmptyTrafficCounters()
             self.__parseConfigurationFile()
             self.__initPeersList()
         else:
@@ -116,23 +117,40 @@ class WireguardConfiguration:
             }
 
             if self.Protocol == 'awg':
-                self.__parser["Interface"]["Jc"] = self.Jc
-                self.__parser["Interface"]["Jc"] = self.Jc
-                self.__parser["Interface"]["Jmin"] = self.Jmin
-                self.__parser["Interface"]["Jmax"] = self.Jmax
-                self.__parser["Interface"]["S1"] = self.S1
-                self.__parser["Interface"]["S2"] = self.S2
-                self.__parser["Interface"]["S3"] = self.S3
-                self.__parser["Interface"]["S4"] = self.S4
-                self.__parser["Interface"]["H1"] = self.H1
-                self.__parser["Interface"]["H2"] = self.H2
-                self.__parser["Interface"]["H3"] = self.H3
-                self.__parser["Interface"]["H4"] = self.H4
-                self.__parser["Interface"]["I1"] = self.I1
-                self.__parser["Interface"]["I2"] = self.I2
-                self.__parser["Interface"]["I3"] = self.I3
-                self.__parser["Interface"]["I4"] = self.I4
-                self.__parser["Interface"]["I5"] = self.I5
+                values = {
+                    "Jc": self.Jc,
+                    "Jmin": self.Jmin,
+                    "Jmax": self.Jmax,
+                    "S1": self.S1,
+                    "S2": self.S2,
+                    "S3": self.S3,
+                    "S4": self.S4,
+                    "H1": self.H1,
+                    "H2": self.H2,
+                    "H3": self.H3,
+                    "H4": self.H4,
+                    "I1": self.I1,
+                    "I2": self.I2,
+                    "I3": self.I3,
+                    "I4": self.I4,
+                    "I5": self.I5,
+                    "HeaderProtectionKey": self.HeaderProtectionKey,
+                    "ContentPaddingAddition": self.ContentPaddingAddition,
+                    "RekeyAfterTime": self.RekeyAfterTime,
+                    "RekeyTimeout": self.RekeyTimeout,
+                    "RejectAfterTime": self.RejectAfterTime,
+                    "KeepaliveTimeout": self.KeepaliveTimeout,
+                    "MaxHandshakeAttempts": self.MaxHandshakeAttempts,
+                    "RandomTrailers": self.RandomTrailers,
+                    "DisableCookies": self.DisableCookies,
+                    "J1": self.J1,
+                    "J2": self.J2,
+                    "J3": self.J3,
+                    "Itime": self.Itime
+                }
+                for key, value in values.items():
+                    if value != None and str(value).strip():
+                        self.__parser["Interface"][key] = str(value)
 
             if "Backup" not in data.keys():
                 self.createDatabase()
@@ -239,17 +257,16 @@ class WireguardConfiguration:
             self.Status = self.getStatus()
 
     def __dropDatabase(self):
-        existingTables = [self.Name, f'{self.Name}_restrict_access', f'{self.Name}_transfer', f'{self.Name}_deleted']
+        existingTables = [self.Name, f'{self.Name}_restrict_access', f'{self.Name}_transfer', f'{self.Name}_deleted', f'{self.Name}_history_endpoint']
         try:
             with self.engine.begin() as conn:
-                for t in existingTables:
+                for name in existingTables:
+                    table = sqlalchemy.Table(name, sqlalchemy.MetaData())
                     conn.execute(
-                        sqlalchemy.text(
-                            f'DROP TABLE "{t}"'
-                        )
+                        sqlalchemy.schema.DropTable(table, if_exists=True)
                     )
-        except Exception as e:
-            current_app.logger.error("Dropping table failed")
+        except Exception:
+            current_app.logger.exception("Dropping table failed")
             return False
         return True
 
@@ -315,7 +332,8 @@ class WireguardConfiguration:
             f'{dbName}_history_endpoint', self.metadata,
             sqlalchemy.Column('id', sqlalchemy.String(255), nullable=False),
             sqlalchemy.Column('endpoint', sqlalchemy.String(255), nullable=False),
-            sqlalchemy.Column('time', time_col_type)
+            sqlalchemy.Column('time', time_col_type),
+            extend_existing=True
         )
         
         self.infoTable = sqlalchemy.Table(
@@ -327,6 +345,16 @@ class WireguardConfiguration:
 
         self.metadata.create_all(self.engine)
 
+    def __fillEmptyTrafficCounters(self):
+        # A NULL counter breaks every sum made with it, so repair rows left that way
+        with self.engine.begin() as conn:
+            for table in [self.peersTable, self.peersRestrictedTable]:
+                for column in ['total_receive', 'total_sent', 'total_data',
+                               'cumu_receive', 'cumu_sent', 'cumu_data']:
+                    conn.execute(
+                        table.update().values({column: 0}).where(table.c[column].is_(None))
+                    )
+
     def __dumpDatabase(self):
         with self.engine.connect() as conn:
             tables = [self.peersTable, self.peersRestrictedTable, self.peersTransferTable, self.peersDeletedTable]
@@ -334,11 +362,19 @@ class WireguardConfiguration:
                 rows = conn.execute(i.select()).mappings().fetchall()
                 for row in rows:
                     insert_stmt = i.insert().values(dict(row))
-                    yield str(insert_stmt.compile(compile_kwargs={"literal_binds": True}))
+                    yield str(
+                        insert_stmt.compile(
+                            dialect=self.engine.dialect,
+                            compile_kwargs={"literal_binds": True},
+                        )
+                    )
 
     def __importDatabase(self, sqlFilePath, restore = False) -> bool:
         if not restore:
-            self.__dropDatabase()
+            if not self.__dropDatabase():
+                raise RuntimeError(
+                    f"Failed to drop tables for configuration {self.Name}"
+                )
         self.createDatabase()
         if not os.path.exists(sqlFilePath):
             return False
@@ -571,7 +607,7 @@ class WireguardConfiguration:
                 if presharedKeyExist:
                     os.remove(uid)
 
-            command = [f"{self.Protocol}-quick", "save", self.Name]
+            command = [f"{self.Protocol}-quick", "save", self.configPath]
             subprocess.check_output(command, stderr=subprocess.STDOUT, timeout=WG_CMD_TIMEOUT)
 
             self.getPeers()
@@ -705,9 +741,9 @@ class WireguardConfiguration:
                     AllPeerShareLinks.updateLinkExpireDate(shareLink.ShareID, datetime.now())
                 if found:
                     try:
-                        subprocess.check_output(f"{self.Protocol} set {self.Name} peer {pf.id} remove",
-                                                shell=True, stderr=subprocess.STDOUT,
-                                                timeout=WG_CMD_TIMEOUT)
+                        subprocess.check_output(
+                            [self.Protocol, "set", self.Name, "peer", pf.id, "remove"],
+                            stderr=subprocess.STDOUT, timeout=WG_CMD_TIMEOUT)
                         conn.execute(
                             self.peersTable.delete().where(
                                 self.peersTable.columns.id == pf.id
@@ -737,7 +773,7 @@ class WireguardConfiguration:
 
     def __wgSave(self) -> tuple[bool, str] | tuple[bool, None]:
         try:
-            command = [f"{self.Protocol}-quick", "save", self.Name]
+            command = [f"{self.Protocol}-quick", "save", self.configPath]
             subprocess.check_output(command, stderr=subprocess.STDOUT, timeout=WG_CMD_TIMEOUT)
 
             return True, None
@@ -808,12 +844,12 @@ class WireguardConfiguration:
                         )
                     ).mappings().fetchone()
                     if cur_i is not None:
-                        total_sent = cur_i['total_sent']
-                        total_receive = cur_i['total_receive']
+                        total_sent = cur_i['total_sent'] or 0
+                        total_receive = cur_i['total_receive'] or 0
                         cur_total_sent = float(data_usage[i][2]) / (1024 ** 3)
                         cur_total_receive = float(data_usage[i][1]) / (1024 ** 3)
-                        cumulative_receive = cur_i['cumu_receive'] + total_receive
-                        cumulative_sent = cur_i['cumu_sent'] + total_sent
+                        cumulative_receive = (cur_i['cumu_receive'] or 0) + total_receive
+                        cumulative_sent = (cur_i['cumu_sent'] or 0) + total_sent
                         if (total_sent * 0.999 ) <= cur_total_sent and (total_receive * 0.999) <= cur_total_receive: # An accuracy of 1K ppm is sufficient
                             total_sent = cur_total_sent
                             total_receive = cur_total_receive
@@ -871,7 +907,7 @@ class WireguardConfiguration:
         self.getStatus()
         if self.Status:
             try:
-                command = [f"{self.Protocol}-quick", "down", self.Name]
+                command = [f"{self.Protocol}-quick", "down", self.configPath]
                 check = subprocess.check_output(command, stderr=subprocess.STDOUT, timeout=WG_CMD_TIMEOUT)
 
                 self.removeAutostart()
@@ -881,7 +917,7 @@ class WireguardConfiguration:
                 return False, "WireGuard command timed out"
         else:
             try:
-                command = [f"{self.Protocol}-quick", "up", self.Name]
+                command = [f"{self.Protocol}-quick", "up", self.configPath]
                 check = subprocess.check_output(command, stderr=subprocess.STDOUT, timeout=WG_CMD_TIMEOUT)
 
                 self.addAutostart()
@@ -952,8 +988,8 @@ class WireguardConfiguration:
         files.sort(key=lambda x: x[1], reverse=True)
 
         for f, ct in files:
-            if RegexMatch(rf"^({self.Name})_(\d+)\\.(conf)$", f):
-                s = re.search(rf"^({self.Name})_(\d+)\\.(conf)$", f)
+            if RegexMatch(rf"^({self.Name})_(\d+)\.(conf)$", f):
+                s = re.search(rf"^({self.Name})_(\d+)\.(conf)$", f)
                 date = s.group(2)
                 d = {
                     "filename": f,
@@ -994,7 +1030,11 @@ class WireguardConfiguration:
         if backupFileName not in backups:
             return False
         try:
-            os.remove(os.path.join(self.__getProtocolPath(), 'WGDashboard_Backup', backupFileName))
+            backupPath = os.path.join(self.__getProtocolPath(), 'WGDashboard_Backup')
+            for ext in ('.conf', '.sql'):
+                f = os.path.join(backupPath, os.path.splitext(backupFileName)[0] + ext)
+                if os.path.exists(f):
+                    os.remove(f)
         except Exception as e:
             return False
         return True
@@ -1025,8 +1065,10 @@ class WireguardConfiguration:
         with open(self.configPath, 'r') as f:
             original = [l.rstrip("\n") for l in f.readlines()]
             allowEdit = ["Address", "PreUp", "PostUp", "PreDown", "PostDown", "ListenPort", "Table"]
+            awgKeys = []
             if self.Protocol == 'awg':
-                allowEdit += ["Jc", "Jmin", "Jmax", "S1", "S2", "S3", "S4", "H1", "H2", "H3", "H4", "I1", "I2", "I3", "I4", "I5"]
+                awgKeys = ["Jc", "Jmin", "Jmax", "S1", "S2", "S3", "S4", "H1", "H2", "H3", "H4", "I1", "I2", "I3", "I4", "I5", "HeaderProtectionKey", "ContentPaddingAddition", "RekeyAfterTime", "RekeyTimeout", "RejectAfterTime", "KeepaliveTimeout", "MaxHandshakeAttempts", "RandomTrailers", "DisableCookies", "J1", "J2", "J3", "Itime"]
+                allowEdit += awgKeys
             start = original.index("[Interface]")
             try:
                 end = original.index("[Peer]")
@@ -1040,7 +1082,10 @@ class WireguardConfiguration:
                     if split[0] not in allowEdit:
                         new.append(original[line])
             for key in allowEdit:
-                new.insert(1, f"{key} = {str(newData[key]).strip()}")
+                val = str(newData.get(key, "")).strip()
+                if key in awgKeys and val == "":
+                    continue
+                new.insert(1, f"{key} = {val}")
             new.append("")
             for line in range(end, len(original)):
                 new.append(original[line])
@@ -1090,6 +1135,7 @@ class WireguardConfiguration:
                 doRenameStatement("_restrict_access")
                 doRenameStatement("_deleted")
                 doRenameStatement("_transfer")
+                doRenameStatement("_history_endpoint")
                 conn.execute(
                     self.infoTable.update()
                     .where(self.infoTable.c.ID == self.Name)
@@ -1240,7 +1286,7 @@ class WireguardConfiguration:
         elif key == "OverridePeerSettings":
             for (key, val) in value.items():
                 try:
-                    status, msg = self.__validateOverridePeerSettings(key, jinja2.Template(val).render(configuration=self.toJson()))
+                    status, msg = self.__validateOverridePeerSettings(key, RenderSandboxedTemplate(val, configuration=self.toJson()))
                     if not status:
                         return False, msg, key
                 except Exception as e:

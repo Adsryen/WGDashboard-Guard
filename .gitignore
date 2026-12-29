@@ -42,6 +42,9 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
+dist
+/src/static/.dist-staging.*
+
 node_modules
 .DS_Store
 dist-ssr

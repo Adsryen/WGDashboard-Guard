@@ -1,6 +1,21 @@
-import re, ipaddress
+import re, ipaddress, socket, urllib.parse
 import subprocess
 import sqlalchemy
+from jinja2.sandbox import SandboxedEnvironment
+
+sandboxEnvironment = SandboxedEnvironment()
+
+def RenderSandboxedTemplate(source: str, **context) -> str:
+    """
+    Render a Jinja2 template within a sandboxed environment. Template sources built with
+    user-provided content (e.g. email body, peer configuration file) must go through this
+    function, so unsafe attribute access (such as __globals__) is denied and template
+    injection cannot escalate into arbitrary code execution.
+    @param source: Template source string, may contain user-provided content
+    @param context: Variables passed into the template
+    @return: Rendered template
+    """
+    return sandboxEnvironment.from_string(source).render(**context)
 
 def RegexMatch(regex, text) -> bool:
     """
@@ -80,9 +95,47 @@ def ValidateEndpointAllowedIPs(IPs) -> tuple[bool, str] | tuple[bool, None]:
             return False, str(e)
     return True, None
 
+CLOUD_METADATA_ADDRESSES = {'100.100.100.200', 'fd00:ec2::254'}
+
+def CheckRequestTarget(url: str) -> tuple[bool, str | None]:
+    """
+    Refuse outbound requests to link-local and cloud metadata addresses. Loopback and
+    private networks stay allowed, since self-hosted webhook receivers usually live there.
+    """
+    try:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in ['http', 'https'] or not parsed.hostname:
+            return False, "URL must start with http:// or https://"
+        results = socket.getaddrinfo(parsed.hostname, parsed.port or 80, proto=socket.IPPROTO_TCP)
+        for result in results:
+            address = ipaddress.ip_address(result[4][0].split('%')[0])
+            address = getattr(address, 'ipv4_mapped', None) or address
+            if (address.is_link_local or address.is_multicast or address.is_unspecified
+                    or str(address) in CLOUD_METADATA_ADDRESSES):
+                return False, f"Requests to {address} are not allowed"
+    except (ValueError, OSError):
+        return False, "URL host could not be resolved"
+    return True, None
+
+def FindTakenAllowedIP(allowedIPs: str, otherPeersAllowedIPs: list[str]) -> str | None:
+    """
+    Return the first entry of allowedIPs that another peer already has, or None.
+    Only identical networks count: WireGuard moves an identical entry from one peer to
+    the other, while a narrower network inside a wider one is valid routing.
+    """
+    def networks(value):
+        for entry in (value or '').split(','):
+            try:
+                yield ipaddress.ip_network(entry.strip(), strict=False)
+            except ValueError:
+                continue
+
+    taken = {network for value in otherPeersAllowedIPs for network in networks(value)}
+    return next((str(network) for network in networks(allowedIPs) if network in taken), None)
+
 def GenerateWireguardPublicKey(privateKey: str) -> tuple[bool, str] | tuple[bool, None]:
     try:
-        publicKey = subprocess.check_output(f"wg pubkey", input=privateKey.encode(), shell=True,
+        publicKey = subprocess.check_output(["wg", "pubkey"], input=privateKey.encode(),
                                             stderr=subprocess.STDOUT)
         return True, publicKey.decode().strip('\n')
     except subprocess.CalledProcessError:
@@ -90,7 +143,7 @@ def GenerateWireguardPublicKey(privateKey: str) -> tuple[bool, str] | tuple[bool
     
 def GenerateWireguardPrivateKey() -> tuple[bool, str] | tuple[bool, None]:
     try:
-        publicKey = subprocess.check_output(f"wg genkey", shell=True,
+        publicKey = subprocess.check_output(["wg", "genkey"],
                                             stderr=subprocess.STDOUT)
         return True, publicKey.decode().strip('\n')
     except subprocess.CalledProcessError:

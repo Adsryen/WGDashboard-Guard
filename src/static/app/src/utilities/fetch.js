@@ -5,17 +5,21 @@ const getHeaders = () => {
 	let headers = {
 		"Content-Type": "application/json"
 	}
-	const store = DashboardConfigurationStore();
-	const crossServer = store.getActiveCrossServer();
-	if (crossServer){
-		headers['wg-dashboard-apikey'] = crossServer.apiKey
-        if (crossServer.headers){
-            for (let header of Object.values(crossServer.headers)){
-                if (header.key && header.value && !Object.keys(headers).includes(header.key)){
-                    headers[header.key] = header.value
-                }
-            }
-        }
+	try{
+		const store = DashboardConfigurationStore();
+		const crossServer = store.getActiveCrossServer();
+		if (crossServer){
+			headers['wg-dashboard-apikey'] = crossServer.apiKey
+			if (crossServer.headers){
+				for (let header of Object.values(crossServer.headers)){
+					if (header.key && header.value && !Object.keys(headers).includes(header.key)){
+						headers[header.key] = header.value
+					}
+				}
+			}
+		}
+	}catch (e) {
+		
 	}
 
 
@@ -23,11 +27,13 @@ const getHeaders = () => {
 }
 
 export const getUrl = (url) => {
-	const store = DashboardConfigurationStore();
-	const apiKey = store.getActiveCrossServer();
-	if (apiKey){
-		return `${apiKey.host}${url}`
-	}
+	try{
+		const store = DashboardConfigurationStore();
+		const apiKey = store.getActiveCrossServer();
+		if (apiKey){
+			return `${apiKey.host}${url}`
+		}
+	}catch (e){}
 	if (import.meta.env.MODE === 'development') {
 		return url;
 	}
@@ -103,6 +109,48 @@ export const fetchPost = async (url, body, callback) => {
 		const response = await fetch(`${getUrl(url)}`, {
 			headers: getHeaders(),
 			method: "POST",
+			body: JSON.stringify(body)
+		});
+		if (!response.ok){
+			await handleFailedResponse(response, callback);
+			return undefined;
+		}
+		const json = await response.json();
+		if (callback){
+			callback(json);
+		}
+		return json;
+	} catch (error){
+		return handleNetworkFailure(error, callback);
+	}
+}
+
+export const fetchPut = async (url, body, callback) => {
+	try {
+		const response = await fetch(`${getUrl(url)}`, {
+			headers: getHeaders(),
+			method: "PUT",
+			body: JSON.stringify(body)
+		});
+		if (!response.ok){
+			await handleFailedResponse(response, callback);
+			return undefined;
+		}
+		const json = await response.json();
+		if (callback){
+			callback(json);
+		}
+		return json;
+	} catch (error){
+		return handleNetworkFailure(error, callback);
+	}
+}
+
+export const fetchDelete = async (url, body, callback) => {
+	try {
+		const response = await fetch(`${getUrl(url)}`, {
+			headers: getHeaders(),
+			method: "DELETE",
 			body: JSON.stringify(body)
 		});
 		if (!response.ok){

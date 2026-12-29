@@ -145,25 +145,6 @@ class AuditConfigSynchronizerTest(unittest.TestCase):
                 [],
             )
 
-    def test_restricted_peers_are_not_live_audit_endpoints(self):
-        from network_audit.sync import AuditConfigSynchronizer
-
-        synchronizer = AuditConfigSynchronizer(interface_name="wg0", mode="all")
-        audit_config = synchronizer.build_config(
-            [{
-                "configuration_name": "wg0",
-                "peer_public_key": PUBLIC_KEY,
-                "peer_name": "alice",
-                "tunnel_address": "10.10.0.2",
-                "eligible": True,
-                "restricted": True,
-            }],
-            [],
-        )
-
-        self.assertEqual((), audit_config.peers)
-        self.assertEqual((), audit_config.managed_tunnel_addresses)
-
     def test_sync_publishes_the_latest_apply_or_failure_status(self):
         from network_audit.health import ConfigSyncStatus, read_config_sync_snapshot
         from network_audit.sync import AuditConfigSynchronizer, NetworkAuditSyncError

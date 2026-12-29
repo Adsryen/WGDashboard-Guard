@@ -7,7 +7,6 @@ const singleHostAddresses = (allowedIp) => String(allowedIp || "")
 export const createPolicyTarget = ({peer, configurationName, tunnelAddress = "", tunnelAddresses = []}) => ({
 	configurationName,
 	tunnelAddress,
-	restricted: peer?.restricted === true,
 	tunnelAddresses: [...new Set([
 		...tunnelAddresses,
 		...singleHostAddresses(peer?.allowed_ip)

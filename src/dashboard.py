@@ -770,6 +770,7 @@ def API_updatePeerSettings(configName):
             if allowed_ip != peer.allowed_ip:
                 try:
                     NetworkPolicyManager.suspend_bindings(configName, [peer.id], _network_policy_actor())
+                    _push_network_policy_to_standby()
                 except NetworkPolicyServiceError as error:
                     return ResponseObject(False, f"Cannot safely change Peer AllowedIPs: {error}", status_code=503)
             if wireguardConfig.Protocol == 'wg':
@@ -831,6 +832,7 @@ def API_deletePeers(configName: str) -> ResponseObject:
             return ResponseObject(False, "Please specify one or more peers", status_code=400)
         try:
             NetworkPolicyManager.suspend_bindings(configName, peers, _network_policy_actor())
+            _push_network_policy_to_standby()
         except NetworkPolicyServiceError as error:
             return ResponseObject(False, f"Cannot safely delete Peer with an active network policy: {error}", status_code=503)
         configuration = WireguardConfigurations.get(configName)
@@ -1547,6 +1549,28 @@ def _sync_network_audit_config() -> None:
         app.logger.warning("Network audit config synchronization is unavailable")
 
 
+MIRROR_PUSH_SCRIPT = "/usr/local/sbin/wgd-push-225.sh"
+
+
+def _push_network_policy_to_standby() -> None:
+    """Best-effort push trigger for the standby gateway after a policy change.
+
+    Runs detached: a standby host that is down must never delay or fail the request that
+    changed the policy on this gateway.
+    """
+    try:
+        subprocess.Popen(
+            [MIRROR_PUSH_SCRIPT],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except OSError as error:
+        app.logger.warning("Network policy standby push is unavailable: %s", error)
+
+
 @app.get(f'{APP_PREFIX}/api/networkPolicy/capabilities')
 def API_NetworkPolicyCapabilities() -> ResponseObject:
     try:
@@ -1564,6 +1588,7 @@ def API_NetworkPolicyOverview() -> ResponseObject:
 def API_NetworkPolicySync() -> ResponseObject:
     try:
         result = NetworkPolicyManager.synchronize_runtime()
+        _push_network_policy_to_standby()
         DashboardLogger.log(str(request.url), str(request.remote_addr), Message="Network policy runtime synchronized")
         return ResponseObject(data=result)
     except NetworkPolicyServiceError as error:
@@ -1605,6 +1630,7 @@ def API_NetworkPolicyApply() -> ResponseObject:
         payload, configuration = _network_policy_payload_from_request()
         result = NetworkPolicyManager.apply(payload, _network_policy_actor())
         _sync_network_audit_config()
+        _push_network_policy_to_standby()
         DashboardLogger.log(str(request.url), str(request.remote_addr), Message=f"Network policy applied: {configuration.Name}")
         return ResponseObject(data=result)
     except PolicyValidationError as error:
@@ -1619,6 +1645,7 @@ def API_NetworkPolicyDeactivate() -> ResponseObject:
         payload, configuration = _network_policy_payload_from_request()
         result = NetworkPolicyManager.deactivate(payload, _network_policy_actor())
         _sync_network_audit_config()
+        _push_network_policy_to_standby()
         DashboardLogger.log(str(request.url), str(request.remote_addr), Message=f"Network policy deactivated: {configuration.Name}")
         return ResponseObject(data=result)
     except PolicyValidationError as error:
@@ -1644,6 +1671,7 @@ def API_NetworkPolicyRollback() -> ResponseObject:
         )
         result = NetworkPolicyManager.rollback(revision_id, _network_policy_actor())
         _sync_network_audit_config()
+        _push_network_policy_to_standby()
         DashboardLogger.log(str(request.url), str(request.remote_addr), Message="Network policy rolled back")
         return ResponseObject(data=result)
     except NetworkPolicyServiceError as error:

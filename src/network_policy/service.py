@@ -208,29 +208,18 @@ class NetworkPolicyService:
 
         for peer in peers:
             binding = (peer["configuration_name"], peer["peer_public_key"], peer.get("tunnel_address") or "")
-            restricted = peer.get("restricted") is True
-            if not peer.get("eligible") and not restricted:
+            if not peer.get("eligible"):
                 rows.append({**peer, "policy_status": "ineligible", "rules": [], "rule_count": 0})
                 continue
 
             live_bindings.add(binding)
             record = bindings.get(binding)
             if record is None:
-                rows.append({
-                    **peer,
-                    "policy_status": "restricted" if restricted else "unmanaged",
-                    "rules": [],
-                    "rule_count": 0,
-                })
+                rows.append({**peer, "policy_status": "unmanaged", "rules": [], "rule_count": 0})
                 continue
 
             policy = record["policy"]
-            if restricted:
-                # "Restrict Access" parks the Peer outside the live interface. The persisted
-                # policy is intentionally kept and becomes effective again once access is
-                # restored, so it must not be reported as an orphan that needs cleanup.
-                status = "restricted"
-            elif record["binding_status"] != "bound":
+            if record["binding_status"] != "bound":
                 status = "orphaned"
             elif record["managed"]:
                 status = "managed"

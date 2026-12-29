@@ -18,15 +18,32 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 from typing import Any
 
 from .service import NetworkPolicyService, NetworkPolicyServiceError, PolicyAgentClient
 
 DASHBOARD_DATABASE_NAME = "wgdashboard"
+MIRROR_PUSH_SCRIPT = "/usr/local/sbin/wgd-push-225.sh"
 EXIT_IN_SYNC = 0
 EXIT_FAILED = 1
 EXIT_DRIFT = 2
+
+
+def _notify_standby() -> None:
+    """Best-effort push after this pass actually rewrote the policy table."""
+    try:
+        subprocess.Popen(
+            [MIRROR_PUSH_SCRIPT],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
 
 
 def build_service(socket_path: str | None = None) -> NetworkPolicyService:
@@ -75,6 +92,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"status": "error", "message": str(error)}, sort_keys=True), file=sys.stderr)
         return EXIT_FAILED
 
+    if not args.check_only and report.get("applied"):
+        _notify_standby()
     print(json.dumps(report, sort_keys=True))
     return exit_code
 

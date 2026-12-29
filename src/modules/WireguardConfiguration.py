@@ -374,13 +374,11 @@ class WireguardConfiguration:
             self.DashboardConfig.SetConfig("WireGuardConfiguration", "autostart", d)
 
     def getRestrictedPeers(self):
-        restrictedPeers = []
+        self.RestrictedPeers = []
         with self.engine.connect() as conn:
             restricted = conn.execute(self.peersRestrictedTable.select()).mappings().fetchall()
             for i in restricted:
-                restrictedPeers.append(Peer(i, self))
-        # Swap once: readers may run while the background thread refreshes this list.
-        self.RestrictedPeers = restrictedPeers
+                self.RestrictedPeers.append(Peer(i, self))
 
     def configurationFileChanged(self) :
         mt = os.path.getmtime(self.configPath)
@@ -639,7 +637,6 @@ class WireguardConfiguration:
         if not self.__wgSave():
             return False, "Failed to save configuration through WireGuard"
         self.getPeers()
-        self.getRestrictedPeers()
         return True, "Allow access successfully"
 
     def restrictPeers(self, listOfPublicKeys) -> tuple[bool, str]:

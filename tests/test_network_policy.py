@@ -599,6 +599,56 @@ class NetworkPolicyOverviewTest(unittest.TestCase):
         self.assertEqual([], overview["rows"][1]["rules"])
         self.assertEqual("out_of_sync", overview["runtime"]["status"])
 
+    def test_restricted_peer_is_listed_as_restricted_and_keeps_its_policy(self):
+        managed = validate_policy(policy_payload())
+
+        class Repository:
+            def current_records(self):
+                return [{
+                    "policy_id": "known-policy",
+                    "policy": managed,
+                    "managed": True,
+                    "version": 2,
+                    "last_apply_status": "applied",
+                    "binding_status": "bound",
+                    "last_apply_at": None,
+                    "updated_at": None,
+                }]
+
+        service = NetworkPolicyService.__new__(NetworkPolicyService)
+        service.repository = Repository()
+        service.agent_client = FakePolicyAgent()
+        overview = service.overview([
+            {
+                "configuration_name": "wg0",
+                "peer_public_key": PUBLIC_KEY,
+                "peer_name": "restricted-peer",
+                "peer_status": "stopped",
+                "allowed_ip": "10.8.0.2/32",
+                "tunnel_address": "10.8.0.2",
+                "eligible": True,
+                "peer_present": True,
+                "restricted": True,
+            },
+            {
+                "configuration_name": "wg0",
+                "peer_public_key": "c" * 43 + "=",
+                "peer_name": "restricted-without-policy",
+                "peer_status": "stopped",
+                "allowed_ip": "10.8.0.4/32",
+                "tunnel_address": "10.8.0.4",
+                "eligible": True,
+                "peer_present": True,
+                "restricted": True,
+            },
+        ])
+
+        self.assertEqual(["restricted", "restricted"], [row["policy_status"] for row in overview["rows"]])
+        by_name = {row["peer_name"]: row for row in overview["rows"]}
+        self.assertEqual(2, by_name["restricted-peer"]["version"])
+        self.assertEqual(3, by_name["restricted-peer"]["rule_count"])
+        self.assertEqual([], by_name["restricted-without-policy"]["rules"])
+
 
 class FakeNftRunner:
     def __init__(self):

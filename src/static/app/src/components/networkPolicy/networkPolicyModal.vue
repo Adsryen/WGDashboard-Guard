@@ -726,6 +726,10 @@ export default {
 				<i class="bi bi-exclamation-triangle"></i>
 				{{ capabilities.capabilities?.message }}
 			</div>
+			<div v-if="target.restricted" class="policy-notice policy-notice-warning">
+				<i class="bi bi-slash-circle"></i>
+				<LocaleText t="Peer access is restricted; its policy is kept and applies again after access is restored" />
+			</div>
 
 			<nav ref="tablist" class="policy-tabs mb-3" role="tablist" :aria-label="GetLocale('Network policy sections')">
 				<button v-for="(tab, tabIndex) in tabs" :key="tab.key" type="button" class="policy-tab" :class="{active: activeTab === tab.key}" role="tab" :id="`policy-tab-${tab.key}`" :aria-controls="`policy-panel-${tab.key}`" :aria-selected="activeTab === tab.key" :tabindex="activeTab === tab.key ? 0 : -1" @click="activeTab = tab.key" @keydown="onTabKeydown($event, tabIndex)"><i :class="tab.icon"></i><span><LocaleText :t="tab.label" /></span></button>

@@ -24,12 +24,13 @@ const search = ref("");
 const expandedRows = ref(new Set());
 const MAX_TARGET_LINES = 2;
 
-const statusOrder = ["managed", "unmanaged", "disabled", "ineligible", "orphaned"];
+const statusOrder = ["managed", "unmanaged", "disabled", "ineligible", "restricted", "orphaned"];
 const statusKeys = {
 	managed: "Policy in effect",
 	unmanaged: "Unmanaged",
 	disabled: "Disabled",
 	ineligible: "Ineligible",
+	restricted: "Access Restricted",
 	orphaned: "Orphaned"
 };
 
@@ -328,6 +329,7 @@ const syncRuntime = async () => {
 									{{ statusLabel(row.policy_status) }}
 								</span>
 								<div v-if="row.policy_status === 'orphaned'" class="small text-danger mt-1"><LocaleText t="No current Peer binding exists for this policy" /></div>
+								<div v-else-if="row.policy_status === 'restricted' && row.version" class="small text-muted mt-1"><LocaleText t="Peer access is restricted; its policy is kept and applies again after access is restored" /></div>
 								<div v-else-if="row.last_apply_status === 'failed'" class="small text-danger mt-1"><LocaleText t="Failed" /></div>
 							</td>
 							<td class="policy-target-cell">
@@ -397,6 +399,7 @@ const syncRuntime = async () => {
 .policy-state-dot { display: inline-block; width: 0.55rem; height: 0.55rem; border-radius: 50%; background: var(--bs-secondary-color); flex: 0 0 auto; }
 .policy-dot-managed { background: var(--bs-success); }
 .policy-dot-disabled { background: var(--bs-warning); }
+.policy-dot-restricted { background: var(--bs-info); }
 .policy-dot-orphaned { background: var(--bs-danger); }
 .policy-target-cell { min-width: 300px; }
 .policy-target-line { display: flex; align-items: baseline; gap: 0.8rem; line-height: 1.6; }

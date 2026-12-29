@@ -177,6 +177,10 @@ class AuditConfigSynchronizer:
         for peer in live_peers:
             if peer.get("configuration_name") != self.interface_name or peer.get("eligible") is not True:
                 continue
+            # "Restrict Access" Peers are parked outside the WireGuard interface: they are not
+            # live endpoints, so neither an observation rule nor a managed binding applies.
+            if peer.get("restricted") is True:
+                continue
             try:
                 snapshot = AuditPeerSnapshot(
                     configuration_name=peer.get("configuration_name"),

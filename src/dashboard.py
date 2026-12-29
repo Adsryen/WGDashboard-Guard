@@ -858,6 +858,8 @@ def API_restrictPeers(configName: str) -> ResponseObject:
             return ResponseObject(False, "Please specify one or more peers")
         configuration = WireguardConfigurations.get(configName)
         status, msg = configuration.restrictPeers(peers)
+        if status:
+            _sync_network_audit_config()
         return ResponseObject(status, msg)
     return ResponseObject(False, "Configuration does not exist", status_code=404)
 
@@ -925,6 +927,8 @@ def API_allowAccessPeers(configName: str) -> ResponseObject:
             return ResponseObject(False, "Please specify one or more peers")
         configuration = WireguardConfigurations.get(configName)
         status, msg = configuration.allowAccessPeers(peers)
+        if status:
+            _sync_network_audit_config()
         return ResponseObject(status, msg)
     return ResponseObject(False, "Configuration does not exist")
 
@@ -937,6 +941,13 @@ def _validate_network_policy_binding(configuration_name, peer_public_key, tunnel
 
     configuration = WireguardConfigurations[configuration_name]
     found_peer, peer = configuration.searchPeer(peer_public_key)
+    if not found_peer:
+        # "Restrict Access" parks the Peer outside the live interface list; its policy stays
+        # editable so that restoring access needs no extra reconfiguration step.
+        for restricted_peer in getattr(configuration, "RestrictedPeers", []):
+            if restricted_peer.id == peer_public_key:
+                found_peer, peer = True, restricted_peer
+                break
     if not found_peer:
         raise PolicyValidationError("Peer does not exist in the WireGuard configuration")
 
@@ -1481,32 +1492,47 @@ def API_NetworkAuditAlertsStatus() -> ResponseObject:
         return ResponseObject(False, str(error), status_code=503)
 
 
+def _network_policy_peer_rows(configuration, peer, *, restricted: bool) -> list[dict]:
+    """One inventory row per single-host tunnel address of a Peer (active or restricted)."""
+    addresses = []
+    for raw_address in str(peer.allowed_ip or "").split(","):
+        try:
+            network = ipaddress.ip_network(raw_address.strip(), strict=False)
+        except ValueError:
+            continue
+        if network.num_addresses == 1:
+            addresses.append(str(network.network_address))
+
+    common = {
+        "configuration_name": configuration.Name,
+        "peer_public_key": peer.id,
+        "peer_name": peer.name or "",
+        "peer_status": peer.status,
+        "allowed_ip": peer.allowed_ip,
+        "peer_present": True,
+        "restricted": restricted,
+    }
+    if addresses:
+        return [{**common, "tunnel_address": address, "eligible": True} for address in addresses]
+    return [{**common, "tunnel_address": "", "eligible": False}]
+
+
 def _network_policy_overview_peers() -> list[dict]:
-    """Build non-sensitive live Peer bindings for the policy inventory."""
+    """Build non-sensitive Peer bindings for the policy inventory.
+
+    WGDashboard's original "Restrict Access" feature parks a Peer in the per-configuration
+    ``*_restrict_access`` table instead of deleting it. Those Peers still own their network
+    policy, so they belong in the inventory (flagged ``restricted``) rather than looking like
+    orphaned policy records.
+    """
     peers = []
     for configuration in WireguardConfigurations.values():
         for peer in configuration.Peers:
-            addresses = []
-            for raw_address in str(peer.allowed_ip or "").split(","):
-                try:
-                    network = ipaddress.ip_network(raw_address.strip(), strict=False)
-                except ValueError:
-                    continue
-                if network.num_addresses == 1:
-                    addresses.append(str(network.network_address))
-
-            common = {
-                "configuration_name": configuration.Name,
-                "peer_public_key": peer.id,
-                "peer_name": peer.name or "",
-                "peer_status": peer.status,
-                "allowed_ip": peer.allowed_ip,
-                "peer_present": True,
-            }
-            if addresses:
-                peers.extend({**common, "tunnel_address": address, "eligible": True} for address in addresses)
-            else:
-                peers.append({**common, "tunnel_address": "", "eligible": False})
+            peers.extend(_network_policy_peer_rows(configuration, peer, restricted=False))
+        # Read the snapshot kept by the background thread: calling getRestrictedPeersList()
+        # here would race with that same refresh and could briefly duplicate rows.
+        for peer in getattr(configuration, "RestrictedPeers", []):
+            peers.extend(_network_policy_peer_rows(configuration, peer, restricted=True))
     return peers
 
 

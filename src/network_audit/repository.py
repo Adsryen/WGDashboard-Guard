@@ -441,13 +441,18 @@ class NetworkAuditRepository:
         identity: str,
         alert_type: str,
         now: datetime,
-        cooldown: timedelta,
+        cooldown: timedelta | None,
         peer_public_key: str | None = None,
         peer_name_snapshot: str | None = None,
         tunnel_address: str | None = None,
     ) -> str | None:
-        """Atomically claim an alert and create its delivery record if cooldown elapsed."""
-        cutoff = now - cooldown
+        """Atomically claim an alert and create its delivery record if cooldown elapsed.
+
+        ``cooldown=None`` claims an identity exactly once until :meth:`reset_alert` removes the
+        marker. State-transition alerts (collector health, storage write) use that so one
+        ongoing fault is not re-announced every cooldown tick.
+        """
+        cutoff = None if cooldown is None else now - cooldown
         values = {
             "AlertIdentity": identity,
             "AlertType": alert_type,
@@ -464,7 +469,7 @@ class NetworkAuditRepository:
                 index_elements=[self.alert_states.c.AlertIdentity]
             )
             claimed = (connection.execute(insert).rowcount or 0) == 1
-            if not claimed:
+            if not claimed and cutoff is not None:
                 update = self.alert_states.update().where(
                     self.alert_states.c.AlertIdentity == identity,
                     self.alert_states.c.LastClaimedAt <= cutoff,
@@ -486,6 +491,13 @@ class NetworkAuditRepository:
                 ErrorSummary=None,
             ))
         return delivery_id
+
+    def reset_alert(self, identity: str) -> None:
+        """Drop the claim marker so a cleared condition can alert again when it recurs."""
+        with self.engine.begin() as connection:
+            connection.execute(
+                self.alert_states.delete().where(self.alert_states.c.AlertIdentity == identity)
+            )
 
     def complete_alert_delivery(
         self,

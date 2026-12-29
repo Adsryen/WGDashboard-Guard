@@ -715,7 +715,7 @@
 	"Apply rules": "应用规则",
 	"Edit access rules": "编辑访问规则",
 	"After application (preview)": "应用后的效果（预览）",
-	"Alerts are throttled by the cooldown; thresholds and the recipient are set on the right.": "告警按冷却时间节流发送；阈值与收件人在右侧设置。",
+	"Alerts are throttled by the cooldown; thresholds and the recipient are set on the right.": "策略拒绝和扫描告警按冷却时间节流发送；采集器健康与存储告警仅在状态变化时发送。阈值与收件人在右侧设置。",
 	"Settings take effect immediately after saving. Complete a test email before enabling alerts.": "保存后立即生效；开启告警前需先完成一次测试邮件。",
 	"Custom": "自定义",
 	"Each connection is counted once across windows.": "同一连接跨窗口去重",

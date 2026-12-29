@@ -77,8 +77,16 @@ def audit_config_hash(config: AuditAgentConfig) -> str:
 def compile_ruleset(config: AuditAgentConfig, table_name: str = TABLE_NAME) -> tuple[str, str]:
     _validate_table_name(table_name)
     digest = audit_config_hash(config)
+    # ``flush table`` drops the rules but keeps the existing chain, and re-adding a chain does
+    # not rewrite its comment. A config whose digest only lives in that comment (no unmanaged
+    # peers to observe) therefore kept the previous comment and failed the ownership/hash
+    # verification forever on 115 (2026-12-29: loaded audit ruleset hash could not be verified).
+    # Recreate the table inside the same batch instead; nft commits a batch atomically, so the
+    # audit rule set is never missing mid-transaction.
     lines = [
-        f"flush table {TABLE_FAMILY} {table_name}",
+        f"add table {TABLE_FAMILY} {table_name}",
+        f"delete table {TABLE_FAMILY} {table_name}",
+        f"add table {TABLE_FAMILY} {table_name}",
         (
             f"add chain {TABLE_FAMILY} {table_name} {CHAIN_NAME} "
             f"{{ type filter hook forward priority {CHAIN_PRIORITY}; policy accept; "
@@ -103,8 +111,7 @@ def compile_ruleset(config: AuditAgentConfig, table_name: str = TABLE_NAME) -> t
 
 
 def compile_audit_check_ruleset(config: AuditAgentConfig) -> tuple[str, str]:
-    body, digest = compile_ruleset(config, f"{TABLE_NAME}_check")
-    return f"add table {TABLE_FAMILY} {TABLE_NAME}_check\n{body}", digest
+    return compile_ruleset(config, f"{TABLE_NAME}_check")
 
 
 def write_applied_config(path: str | Path, config: AuditAgentConfig) -> None:

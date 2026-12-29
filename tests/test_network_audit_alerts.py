@@ -143,6 +143,94 @@ class NetworkAuditAlertCoreTest(unittest.TestCase):
             now=BASE_TIME + timedelta(minutes=30),
         ))
 
+    def test_claim_without_cooldown_stays_claimed_until_reset(self):
+        first = self.service.claim_alert(
+            identity="collector_health", alert_type="collector_health", cooldown=None, now=BASE_TIME,
+        )
+        self.assertIsNotNone(first)
+        self.assertIsNone(self.service.claim_alert(
+            identity="collector_health", alert_type="collector_health", cooldown=None,
+            now=BASE_TIME + timedelta(days=1),
+        ))
+        self.service.reset_alert("collector_health")
+        self.assertIsNotNone(self.service.claim_alert(
+            identity="collector_health", alert_type="collector_health", cooldown=None,
+            now=BASE_TIME + timedelta(days=1, seconds=1),
+        ))
+
+    def test_a_persistent_health_fault_alerts_once_and_rearms_after_recovery(self):
+        mailer = FakeMailer()
+        runner = NetworkAuditAlertRunner(
+            self.service,
+            configuration_provider=lambda: self.configuration(),
+            health_path=self.health_path,
+            email_sender_factory=lambda: mailer,
+            health_timeout=timedelta(days=1),
+        )
+        degraded = HealthSnapshot(
+            HealthStatus.DEGRADED, BASE_TIME,
+            degraded_since_at=BASE_TIME - timedelta(minutes=10),
+            last_error="audit database unavailable",
+        )
+        self.write_fresh(degraded)
+        first = runner.run_once(BASE_TIME)
+        self.assertEqual(1, first.claims_created)
+        self.assertEqual(1, len(mailer.sent))
+
+        # Same ongoing fault 40 minutes later, past the 30 minute cooldown: no new mail.
+        self.write_fresh(degraded)
+        later = runner.run_once(BASE_TIME + timedelta(minutes=40))
+        self.assertEqual(0, later.claims_created)
+        self.assertEqual(1, len(mailer.sent))
+
+        # Recovery re-arms the alert; the next episode mails once again.
+        self.write_fresh(HealthSnapshot(HealthStatus.HEALTHY, BASE_TIME))
+        runner.run_once(BASE_TIME + timedelta(minutes=41))
+        self.write_fresh(HealthSnapshot(
+            HealthStatus.DEGRADED, BASE_TIME + timedelta(minutes=41),
+            degraded_since_at=BASE_TIME + timedelta(minutes=31),
+            last_error="audit database unavailable",
+        ))
+        again = runner.run_once(BASE_TIME + timedelta(minutes=42))
+        self.assertEqual(1, again.claims_created)
+        self.assertEqual(2, len(mailer.sent))
+
+    def test_a_persistent_storage_fault_alerts_once_and_rearms_after_it_clears(self):
+        mailer = FakeMailer()
+        runner = NetworkAuditAlertRunner(
+            self.service,
+            configuration_provider=lambda: self.configuration(),
+            health_path=self.health_path,
+            email_sender_factory=lambda: mailer,
+            health_timeout=timedelta(days=1),
+        )
+        self.write_fresh(HealthSnapshot(
+            HealthStatus.HEALTHY, BASE_TIME, write_failures=2,
+            last_write_failure_at=BASE_TIME - timedelta(seconds=10),
+        ))
+        first = runner.run_once(BASE_TIME)
+        self.assertEqual(1, first.claims_created)
+
+        # Still reported as failing 10 minutes later, past cooldown: no new mail.
+        self.write_fresh(HealthSnapshot(
+            HealthStatus.HEALTHY, BASE_TIME + timedelta(minutes=10), write_failures=3,
+            last_write_failure_at=BASE_TIME + timedelta(minutes=10) - timedelta(seconds=10),
+        ))
+        later = runner.run_once(BASE_TIME + timedelta(minutes=10))
+        self.assertEqual(0, later.claims_created)
+        self.assertEqual(1, len(mailer.sent))
+
+        # A healthy snapshot without failures clears the marker and allows a later alert.
+        self.write_fresh(HealthSnapshot(HealthStatus.HEALTHY, BASE_TIME + timedelta(minutes=11)))
+        runner.run_once(BASE_TIME + timedelta(minutes=11))
+        self.write_fresh(HealthSnapshot(
+            HealthStatus.HEALTHY, BASE_TIME + timedelta(minutes=12), write_failures=1,
+            last_write_failure_at=BASE_TIME + timedelta(minutes=12) - timedelta(seconds=5),
+        ))
+        again = runner.run_once(BASE_TIME + timedelta(minutes=12))
+        self.assertEqual(1, again.claims_created)
+        self.assertEqual(2, len(mailer.sent))
+
     def test_health_evaluation_handles_missing_stale_and_storage_failure(self):
         missing = evaluate_health_snapshot(self.health_path, now=BASE_TIME)
         self.assertEqual("collector_health", missing[0].identity)

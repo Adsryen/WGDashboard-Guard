@@ -240,7 +240,7 @@ class NetworkAuditService:
         *,
         identity: str,
         alert_type: str,
-        cooldown: timedelta,
+        cooldown: timedelta | None,
         now: datetime | None = None,
         peer_public_key: str | None = None,
         peer_name_snapshot: str | None = None,
@@ -250,8 +250,8 @@ class NetworkAuditService:
             raise ValueError("identity must be a non-empty string up to 96 characters")
         if not isinstance(alert_type, str) or not alert_type or len(alert_type) > 32:
             raise ValueError("alert_type must be a non-empty string up to 32 characters")
-        if not isinstance(cooldown, timedelta) or cooldown < timedelta(0):
-            raise ValueError("cooldown must be a zero or greater timedelta")
+        if cooldown is not None and (not isinstance(cooldown, timedelta) or cooldown < timedelta(0)):
+            raise ValueError("cooldown must be null or a zero or greater timedelta")
         normalized_now = normalize_utc(now or datetime.now(timezone.utc), "now")
         try:
             return self.repository.claim_alert(
@@ -263,6 +263,15 @@ class NetworkAuditService:
                 peer_name_snapshot=peer_name_snapshot,
                 tunnel_address=tunnel_address,
             )
+        except SQLAlchemyError as error:
+            raise NetworkAuditServiceError("audit database is unavailable") from error
+
+    def reset_alert(self, identity: str) -> None:
+        """Re-arm a state-transition alert after its condition has cleared."""
+        if not isinstance(identity, str) or not identity or len(identity) > 96:
+            raise ValueError("identity must be a non-empty string up to 96 characters")
+        try:
+            self.repository.reset_alert(identity)
         except SQLAlchemyError as error:
             raise NetworkAuditServiceError("audit database is unavailable") from error
 

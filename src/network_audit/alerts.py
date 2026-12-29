@@ -34,6 +34,10 @@ DEFAULT_STORAGE_WRITE_RECENCY = timedelta(minutes=5)
 # this old means two consecutive readings must agree before mail is sent.
 DEFAULT_HEALTH_DEGRADED_SUSTAIN = timedelta(seconds=120)
 ALERT_WINDOW = timedelta(minutes=5)
+# Health and storage alerts describe one ongoing condition, not each poll. They are announced
+# once per episode (claimed without a cooldown) and re-armed only after the condition clears,
+# while denied/scan activity alerts keep the configured cooldown.
+TRANSITION_ALERT_TYPES = frozenset({"collector_health", "storage_write"})
 MAX_ERROR_SUMMARY_LENGTH = 512
 MAX_POLL_INTERVAL_SECONDS = 3600
 _EMAIL_PATTERN = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
@@ -348,6 +352,7 @@ class NetworkAuditAlertRunner:
         events = evaluate_health_snapshot(self.health_path, now=current_time, timeout=self.health_timeout)
         try:
             events.extend(self._activity_events(configuration, current_time))
+            self._rearm_cleared_transition_alerts(events)
         except (NetworkAuditServiceError, ValueError) as error:
             summary = bounded_error(error)
             self._record_run(current_time, configuration.delivery_enabled, len(events), 0, summary)
@@ -373,10 +378,11 @@ class NetworkAuditAlertRunner:
         deliveries_failed = 0
         for event in events:
             try:
+                cooldown = None if event.alert_type in TRANSITION_ALERT_TYPES else configuration.cooldown
                 delivery_id = self.service.claim_alert(
                     identity=event.identity,
                     alert_type=event.alert_type,
-                    cooldown=configuration.cooldown,
+                    cooldown=cooldown,
                     now=current_time,
                     peer_public_key=event.peer_public_key,
                     peer_name_snapshot=event.peer_name_snapshot,
@@ -411,6 +417,13 @@ class NetworkAuditAlertRunner:
                 deliveries_failed += 1
         self._record_run(current_time, True, len(events), claims_created, None)
         return AlertRunResult(current_time, len(events), claims_created, deliveries_succeeded, deliveries_failed)
+
+    def _rearm_cleared_transition_alerts(self, events: list[AlertEvent]) -> None:
+        """Forget a transition alert once its condition is gone so the next episode can mail."""
+        active_types = {event.alert_type for event in events}
+        for alert_type in sorted(TRANSITION_ALERT_TYPES):
+            if alert_type not in active_types:
+                self.service.reset_alert(alert_type)
 
     def _activity_events(self, configuration: AlertConfiguration, now: datetime) -> list[AlertEvent]:
         events: list[AlertEvent] = []
